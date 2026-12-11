@@ -112,10 +112,50 @@ jobs:
           '| --- | --- | --- |' >> $env:GITHUB_STEP_SUMMARY
           if ($roleRows.Count -eq 0) {
             'No direct or inherited assignments were returned for this principal.' >> $env:GITHUB_STEP_SUMMARY
+            Write-Output 'No direct or inherited assignments were returned for this principal.'
           } else {
             $roleRows | Sort-Object -Unique >> $env:GITHUB_STEP_SUMMARY
+            $roleRows | Sort-Object -Unique | ForEach-Object { Write-Output "UMI role: $_" }
           }
           'This is not a complete effective-access evaluation: group assignments, deny assignments, conditions, and inactive PIM roles are not evaluated.' >> $env:GITHUB_STEP_SUMMARY
+
+          '' >> $env:GITHUB_STEP_SUMMARY
+          '### Exact AVM test resource groups' >> $env:GITHUB_STEP_SUMMARY
+          '| Group | Exists | Basic ownership markers match |' >> $env:GITHUB_STEP_SUMMARY
+          '| --- | --- | --- |' >> $env:GITHUB_STEP_SUMMARY
+          $conflictingGroups = 0
+          foreach ($groupName in @(
+            'rg-avm-ci-azure-local-control',
+            'rg-avm-ci-azure-local-foundation',
+            'rg-avm-ci-azure-local-image',
+            'rg-avm-ci-azure-local-image-build'
+          )) {
+            $exists = Invoke-AzRead -Arguments @(
+              'group', 'exists', '--name', $groupName, '--subscription', $env:VALIDATE_SUBSCRIPTION_ID
+            )
+            if ($exists -isnot [bool]) { throw 'Resource group existence check did not return a boolean.' }
+            $ownership = 'Not applicable'
+            if ($exists) {
+              $group = Invoke-AzRead -Arguments @(
+                'group', 'show', '--name', $groupName, '--subscription', $env:VALIDATE_SUBSCRIPTION_ID
+              )
+              $ownership = $group.tags.'avm-owner' -ceq 'Azure/bicep-registry-modules' -and
+                $group.tags.'avm-environment' -ceq 'azure-local' -and
+                $group.tags.lifecycle -ceq 'tenant-persistent' -and
+                $group.tags.'avm-version' -ceq '1' -and
+                $group.tags.'avm-tenant' -ieq $env:VALIDATE_TENANT_ID -and
+                $group.tags.'avm-subscription' -ieq $env:VALIDATE_SUBSCRIPTION_ID -and
+                $group.location -ceq 'australiaeast' -and
+                $group.properties.provisioningState -ceq 'Succeeded'
+              if (-not $ownership) { $conflictingGroups++ }
+            }
+            "| $groupName | $exists | $ownership |" >> $env:GITHUB_STEP_SUMMARY
+            Write-Output "AVM group: $groupName; exists=$exists; basicOwnership=$ownership"
+          }
+          'Basic markers do not validate the full contract, active owner, generation, receipt binding, or lease. Existing groups must not be adopted based on this check alone.' >> $env:GITHUB_STEP_SUMMARY
+          if ($conflictingGroups -gt 0) {
+            throw 'An exact AVM group name is already present with mismatched ownership or provisioning markers. No changes were made; preparation must not proceed.'
+          }
 
           $resourceTypes = @(Invoke-AzRead -Arguments @(
             'resource', 'list', '--subscription', $env:VALIDATE_SUBSCRIPTION_ID, '--query', '[].type'
