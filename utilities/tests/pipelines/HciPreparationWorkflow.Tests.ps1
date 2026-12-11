@@ -170,9 +170,53 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
         }
     }
 
+    It 'Applies managed-image selection only in the approved fork context: <case>' -TestCases @(
+        @{ case = 'approved'; repository = 'chirag1603/bicep-registry-modules'; ref = 'refs/heads/users/chirag1603/hci-readonly-preflight'; mode = 'managed'; allowed = $true }
+        @{ case = 'wrong repository'; repository = 'Azure/bicep-registry-modules'; ref = 'refs/heads/users/chirag1603/hci-readonly-preflight'; mode = 'managed'; allowed = $false }
+        @{ case = 'wrong branch'; repository = 'chirag1603/bicep-registry-modules'; ref = 'refs/heads/main'; mode = 'managed'; allowed = $false }
+        @{ case = 'invalid source'; repository = 'chirag1603/bicep-registry-modules'; ref = 'refs/heads/users/chirag1603/hci-readonly-preflight'; mode = 'invalid'; allowed = $false }
+    ) {
+        param ($repository, $ref, $mode, $allowed)
+        $invoke = $prepareSteps | Where-Object name -EQ 'Advance the recorded lifecycle operation'
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($invoke.with.inlineScript, [ref] $null, [ref] $null)
+        $selection = $ast.Find({
+                param ($node)
+                $node -is [System.Management.Automation.Language.IfStatementAst] -and
+                $node.Clauses[0].Item1.Extent.Text -eq '$env:HCI_HOST_IMAGE_SOURCE -ceq ''managed'''
+            }, $true)
+        $selection | Should -Not -BeNullOrEmpty
+        $script = [scriptblock]::Create($selection.Extent.Text)
+        $saved = @{}
+        foreach ($name in @('GITHUB_REPOSITORY', 'GITHUB_REF', 'HCI_HOST_IMAGE_SOURCE', 'AVM_CI_SECRETS')) {
+            $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        }
+        try {
+            $env:GITHUB_REPOSITORY = $repository
+            $env:GITHUB_REF = $ref
+            $env:HCI_HOST_IMAGE_SOURCE = $mode
+            $env:AVM_CI_SECRETS = '{"CI_OTHER":"retained"}'
+            if ($allowed) {
+                & $script
+                . (Join-Path $RepoRootPath 'utilities' 'pipelines' 'sharedScripts' 'Get-CIParameterMap.ps1')
+                $parameters = Get-CIParameterMap -TemplateParameters @{ hciHostImageReferenceId = @{ type = 'secureString' } } `
+                    -GitHubSecrets $env:AVM_CI_SECRETS -KeyVaultName 'must-not-be-read'
+                $parameters.hciHostImageReferenceId | Should -BeOfType ([securestring])
+                $parameters.hciHostImageReferenceId.Length | Should -Be 0
+                ($env:AVM_CI_SECRETS | ConvertFrom-Json).CI_OTHER | Should -Be 'retained'
+            } else {
+                { & $script } | Should -Throw
+                $env:AVM_CI_SECRETS | Should -Be '{"CI_OTHER":"retained"}'
+            }
+        } finally {
+            foreach ($name in $saved.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $saved[$name])
+            }
+        }
+    }
+
     It 'Uses variable overrides before secrets, without transporting resource identities as cross-job outputs' {
         $selector = $prepareSteps | Where-Object id -EQ subscription
-        $selector.env.TEST_SUBSCRIPTION_IDS | Should -Be '${{ vars.VALIDATE_SUBSCRIPTION_IDS || vars.TEST_SUBSCRIPTION_IDS || secrets.VALIDATE_SUBSCRIPTION_IDS || secrets.TEST_SUBSCRIPTION_IDS }}'
+        $selector.env.TEST_SUBSCRIPTION_IDS | Should -Be '${{ vars.VALIDATE_SUBSCRIPTION_IDS || vars.TEST_SUBSCRIPTION_IDS || secrets.VALIDATE_SUBSCRIPTION_IDS || secrets.TEST_SUBSCRIPTION_IDS || (github.repository == ''chirag1603/bicep-registry-modules'' && github.ref == ''refs/heads/users/chirag1603/hci-readonly-preflight'' && format(''[{{"id":"{0}","name":"Fork Azure Local","tag":"Azure Local"}}]'', secrets.VALIDATE_SUBSCRIPTION_ID)) }}'
         $selector.run | Should -Match ([regex]::Escape("Get-HciTestSubscription -ModulePath 'avm/res/azure-stack-hci/logical-network'"))
         $invoke = $prepareSteps | Where-Object { $_.name -eq 'Advance the recorded lifecycle operation' }
         $invoke.with.inlineScript | Should -Match ([regex]::Escape('Invoke-HciPreparationStep -Stage $env:HCI_STAGE'))
