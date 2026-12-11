@@ -18,12 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      contents: read
       id-token: write
     env:
       VALIDATE_CLIENT_ID: ${{ secrets.VALIDATE_CLIENT_ID }}
       VALIDATE_TENANT_ID: ${{ secrets.VALIDATE_TENANT_ID }}
       VALIDATE_SUBSCRIPTION_ID: ${{ secrets.VALIDATE_SUBSCRIPTION_ID }}
       CI_KEY_VAULT_NAME: ${{ vars.CI_KEY_VAULT_NAME }}
+      HCI_RESOURCE_PROVIDER_OBJECT_ID: ${{ secrets.CI_BUILTINSERVICEPRINCIPALOBJECTID || vars.CI_BUILTINSERVICEPRINCIPALOBJECTID }}
     steps:
       - name: "Validate configured identity identifiers"
         shell: pwsh
@@ -44,6 +46,11 @@ jobs:
           client-id: ${{ secrets.VALIDATE_CLIENT_ID }}
           tenant-id: ${{ secrets.VALIDATE_TENANT_ID }}
           subscription-id: ${{ secrets.VALIDATE_SUBSCRIPTION_ID }}
+
+      - name: "Checkout validated image-readiness helper"
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: "Read identity, role assignments, and resource counts"
         shell: pwsh
@@ -192,7 +199,14 @@ jobs:
           $imageConfigured = @($secretMetadata | Where-Object name -IEQ 'CI-hciHostImageReferenceId').Count -gt 0
           Write-Output "Foundation prerequisite: external host image configured=$imageConfigured."
           $hciPrincipalConfigured = @($secretMetadata | Where-Object name -IEQ 'CI-builtInServicePrincipalObjectId').Count -gt 0
-          if (-not $hciPrincipalConfigured) {
+          if ($env:HCI_RESOURCE_PROVIDER_OBJECT_ID) {
+            $providerObjectId = [guid]::Empty
+            if (-not [guid]::TryParseExact($env:HCI_RESOURCE_PROVIDER_OBJECT_ID, 'D', [ref] $providerObjectId) -or
+                $providerObjectId -eq [guid]::Empty) {
+              throw 'The explicit HCI resource-provider object ID must be a non-empty GUID.'
+            }
+            Write-Output 'Foundation prerequisite: using the operator-supplied HCI provider object ID. Directory lookup skipped; tenant/application mapping is operator-confirmed.'
+          } elseif (-not $hciPrincipalConfigured) {
             $hciPrincipals = @(Invoke-AzRead -Arguments @(
               'ad', 'sp', 'list', '--filter', "appId eq '1412d89f-b8a8-4111-b4fd-e82905cbd85d'", '--query', '[].id'
             ))
@@ -201,6 +215,52 @@ jobs:
             }
           }
           Write-Output 'Foundation prerequisite: HCI resource-provider principal has a configured value or a unique directory lookup.'
+
+          if ($imageConfigured) {
+            $imageId = Invoke-AzRead -Arguments @(
+              'keyvault', 'secret', 'show', '--vault-name', $env:CI_KEY_VAULT_NAME,
+              '--name', 'CI-hciHostImageReferenceId', '--query', 'value'
+            )
+            if ($imageId -isnot [string] -or
+                $imageId -notmatch '^/subscriptions/[0-9a-f-]{36}/resourceGroups/[a-z0-9_.()-]+/providers/Microsoft\.Compute/galleries/[a-z0-9_.-]+/images/[a-z0-9_.-]+/versions/\d+\.\d+\.\d+$') {
+              throw 'The configured host image must be an immutable Compute Gallery image-version resource ID.'
+            }
+            Write-Output "::add-mask::$imageId"
+            foreach ($part in ($imageId -split '/')[@(2, 4, 8, 10)]) {
+              Write-Output "::add-mask::$part"
+            }
+            $image = Invoke-AzRead -Arguments @(
+              'rest', '--method', 'get', '--url',
+              "https://management.azure.com${imageId}?api-version=2024-03-03&`$expand=ReplicationStatus"
+            )
+            . (Join-Path $env:GITHUB_WORKSPACE 'utilities' 'e2e-template-assets' 'module-specific' 'azure-stack-hci' 'Get-HciImageVersionAvailability.ps1')
+            $availability = Get-HciImageVersionAvailability -ImageVersionResource $image -RequiredRegions @('australiaeast')
+            if (-not $availability.Ready) {
+              throw "The existing host image is not ready in australiaeast. $($availability.Details)"
+            }
+            Write-Output 'Foundation prerequisite: existing immutable host image is readable and fully replicated in australiaeast.'
+          }
+
+          $skus = @(Invoke-AzRead -Arguments @(
+            'vm', 'list-skus', '--location', 'australiaeast', '--resource-type', 'virtualMachines',
+            '--size', 'Standard_E48bds_v5', '--all'
+          ) | Where-Object name -CEQ 'Standard_E48bds_v5')
+          if ($skus.Count -ne 1 -or @($skus[0].restrictions | Where-Object type -EQ 'Location').Count -gt 0) {
+            throw 'The required Standard_E48bds_v5 host SKU is unavailable or location-restricted in australiaeast.'
+          }
+          $usage = @(Invoke-AzRead -Arguments @('vm', 'list-usage', '--location', 'australiaeast'))
+          foreach ($quotaName in @('cores', $skus[0].family)) {
+            $quota = @($usage | Where-Object { $_.name.value -ieq $quotaName })
+            if ($quota.Count -ne 1 -or $null -eq $quota[0].limit -or $null -eq $quota[0].currentValue) {
+              throw 'The regional or host-family vCPU quota could not be resolved.'
+            }
+            $available = $quota[0].limit - $quota[0].currentValue
+            Write-Output "Foundation quota: $quotaName; remaining=$available; hostRequired=48."
+            if ($available -lt 48) {
+              throw "Insufficient $quotaName vCPU quota in australiaeast: need 48 available, found $available."
+            }
+          }
+          Write-Output 'Host SKU and vCPU quota checks passed. This does not reserve capacity or validate every deployment quota.'
 
           $resourceTypes = @(Invoke-AzRead -Arguments @(
             'resource', 'list', '--subscription', $env:VALIDATE_SUBSCRIPTION_ID, '--query', '[].type'
