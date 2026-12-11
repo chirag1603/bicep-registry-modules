@@ -1,0 +1,140 @@
+name: ".Platform - Read-only Azure Local preflight"
+
+on:
+  push:
+    branches:
+      - users/chirag1603/hci-readonly-preflight
+    paths:
+      - .github/workflows/platform.hci.preflight.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  preflight:
+    name: "Verify UMI and subscription without deploying"
+    if: ${{ github.repository == 'chirag1603/bicep-registry-modules' && github.ref == 'refs/heads/users/chirag1603/hci-readonly-preflight' }}
+    environment: avm-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    env:
+      VALIDATE_CLIENT_ID: ${{ secrets.VALIDATE_CLIENT_ID }}
+      VALIDATE_TENANT_ID: ${{ secrets.VALIDATE_TENANT_ID }}
+      VALIDATE_SUBSCRIPTION_ID: ${{ secrets.VALIDATE_SUBSCRIPTION_ID }}
+    steps:
+      - name: "Validate configured identity identifiers"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('VALIDATE_CLIENT_ID', 'VALIDATE_TENANT_ID', 'VALIDATE_SUBSCRIPTION_ID')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            $parsed = [guid]::Empty
+            if (-not [guid]::TryParseExact($value, 'D', [ref] $parsed) -or $parsed -eq [guid]::Empty) {
+              throw "$name must contain a non-empty GUID in the avm-validation environment."
+            }
+            Write-Output "::add-mask::$value"
+          }
+
+      - name: "Authenticate using the configured identity"
+        uses: azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c # v3.0.2
+        with:
+          client-id: ${{ secrets.VALIDATE_CLIENT_ID }}
+          tenant-id: ${{ secrets.VALIDATE_TENANT_ID }}
+          subscription-id: ${{ secrets.VALIDATE_SUBSCRIPTION_ID }}
+
+      - name: "Read identity, role assignments, and resource counts"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Invoke-AzRead {
+            param ([string[]] $Arguments)
+            $output = & az @Arguments --only-show-errors --output json
+            if ($LASTEXITCODE -ne 0) {
+              throw "Read-only Azure CLI command failed: $($Arguments[0..1] -join ' '). No deployment was attempted."
+            }
+            return ($output | ConvertFrom-Json -Depth 50 -ErrorAction Stop)
+          }
+
+          $account = Invoke-AzRead -Arguments @('account', 'show')
+          if ($account.id -ine $env:VALIDATE_SUBSCRIPTION_ID -or
+              $account.tenantId -ine $env:VALIDATE_TENANT_ID -or
+              $account.user.name -ine $env:VALIDATE_CLIENT_ID -or
+              $account.user.type -ine 'servicePrincipal' -or
+              $account.state -ine 'Enabled') {
+            throw 'The signed-in account does not match the configured identity, tenant, and enabled subscription.'
+          }
+          '## Read-only Azure Local preflight' >> $env:GITHUB_STEP_SUMMARY
+          '- OIDC login matches the configured client, tenant, and subscription.' >> $env:GITHUB_STEP_SUMMARY
+          Write-Output 'OIDC account matches the configured identity and subscription.'
+
+          $identities = @(Invoke-AzRead -Arguments @('identity', 'list', '--subscription', $env:VALIDATE_SUBSCRIPTION_ID))
+          $matchingIdentities = @($identities | Where-Object clientId -IEQ $env:VALIDATE_CLIENT_ID)
+          if ($matchingIdentities.Count -ne 1) {
+            throw 'Could not verify exactly one matching UMI in this subscription. The identity may be an application or hosted in another subscription; do not infer its identity type from successful login alone.'
+          }
+          $identity = $matchingIdentities[0]
+          $principalId = [guid]::Empty
+          if (-not [guid]::TryParse($identity.principalId, [ref] $principalId) -or
+              $principalId -eq [guid]::Empty -or $identity.tenantId -ine $env:VALIDATE_TENANT_ID) {
+            throw 'The matching UMI has an invalid principal or an unexpected tenant.'
+          }
+          Write-Output "::add-mask::$($identity.principalId)"
+          Write-Output 'Verified a matching user-assigned managed identity.'
+          '- Matching user-assigned managed identity verified in the target subscription.' >> $env:GITHUB_STEP_SUMMARY
+
+          $assignments = @(Invoke-AzRead -Arguments @(
+            'role', 'assignment', 'list', '--assignee-object-id', $identity.principalId,
+            '--subscription', $env:VALIDATE_SUBSCRIPTION_ID, '--all', '--include-inherited', '--fill-principal-name', 'false'
+          ))
+          $subscriptionScope = "/subscriptions/$($env:VALIDATE_SUBSCRIPTION_ID)"
+          $roleRows = @(
+            foreach ($assignment in $assignments) {
+              $scope = [string] $assignment.scope
+              $scopeKind = if ($scope -ieq $subscriptionScope) {
+                'Subscription'
+              } elseif ($scope.StartsWith("$subscriptionScope/", [StringComparison]::OrdinalIgnoreCase)) {
+                'Resource group or resource'
+              } else {
+                'Inherited'
+              }
+              $roleName = ([string] $assignment.roleDefinitionName) -replace '[\r\n|]', ' '
+              if ([string]::IsNullOrWhiteSpace($roleName)) { $roleName = 'Unresolved role definition' }
+              $conditional = -not [string]::IsNullOrWhiteSpace([string] $assignment.condition)
+              "| $roleName | $scopeKind | $conditional |"
+            }
+          )
+          '' >> $env:GITHUB_STEP_SUMMARY
+          '### Visible assignments to the UMI principal' >> $env:GITHUB_STEP_SUMMARY
+          '| Role | Scope category | Conditional |' >> $env:GITHUB_STEP_SUMMARY
+          '| --- | --- | --- |' >> $env:GITHUB_STEP_SUMMARY
+          if ($roleRows.Count -eq 0) {
+            'No direct or inherited assignments were returned for this principal.' >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            $roleRows | Sort-Object -Unique >> $env:GITHUB_STEP_SUMMARY
+          }
+          'This is not a complete effective-access evaluation: group assignments, deny assignments, conditions, and inactive PIM roles are not evaluated.' >> $env:GITHUB_STEP_SUMMARY
+
+          $resourceTypes = @(Invoke-AzRead -Arguments @(
+            'resource', 'list', '--subscription', $env:VALIDATE_SUBSCRIPTION_ID, '--query', '[].type'
+          ))
+          '' >> $env:GITHUB_STEP_SUMMARY
+          '### Visible foundation resource counts' >> $env:GITHUB_STEP_SUMMARY
+          '| Resource type | Count |' >> $env:GITHUB_STEP_SUMMARY
+          '| --- | --- |' >> $env:GITHUB_STEP_SUMMARY
+          foreach ($type in @(
+            'Microsoft.AzureStackHCI/clusters',
+            'Microsoft.HybridCompute/machines',
+            'Microsoft.ResourceConnector/appliances',
+            'Microsoft.ExtendedLocation/customLocations',
+            'Microsoft.Compute/virtualMachines'
+          )) {
+            $count = @($resourceTypes | Where-Object { $_ -ieq $type }).Count
+            "| $type | $count |" >> $env:GITHUB_STEP_SUMMARY
+            Write-Output "${type}: $count"
+          }
+          '' >> $env:GITHUB_STEP_SUMMARY
+          'Counts reflect resources visible to this identity, not proof of foundation health or deployment readiness.' >> $env:GITHUB_STEP_SUMMARY
+          'No Azure resources, role assignments, leases, receipts, or catalog operations were created or changed.' >> $env:GITHUB_STEP_SUMMARY
