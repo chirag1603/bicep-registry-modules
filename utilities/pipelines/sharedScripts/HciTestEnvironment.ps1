@@ -1587,6 +1587,7 @@ function Test-HciNodeSupportDiagnostics {
     $allowedRoleDefinitionIds = @(
         'cd570a14-e51a-42ad-bac8-bafd67325302' # Azure Connected Machine Resource Administrator
         'b24988ac-6180-42a0-ab88-20f7382dd24c' # Contributor
+        '8e3af657-a8ff-443c-a75c-2fe8c4bcb635' # Owner
     )
     $effectiveAssignments = @($assignments | Where-Object {
             $scope = [string] $_.Scope

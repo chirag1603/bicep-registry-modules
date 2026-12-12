@@ -1496,10 +1496,17 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly -ParameterFilter { $Method -ne 'GET' }
         }
 
-        It 'Runs the read-only Support.AksArc checks once on the exact Arc node' {
+        It 'Runs the read-only Support.AksArc checks once on the exact Arc node with <role>' -TestCases @(
+            @{ role = 'Azure Connected Machine Resource Administrator'; roleId = 'cd570a14-e51a-42ad-bac8-bafd67325302'; subscriptionScope = $false }
+            @{ role = 'Contributor'; roleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c'; subscriptionScope = $false }
+            @{ role = 'Owner'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true }
+        ) {
+            param ($role, $roleId, $subscriptionScope)
             Add-Registry -State Preparing -FoundationState Provisioned
             Add-ReadyImage
             Add-ReadyFoundation
+            $script:diagnosticRoleId = $roleId
+            $script:diagnosticRoleScope = $subscriptionScope ? "/subscriptions/$($context.SubscriptionId)" : $context.GroupIds.foundation
             $machineId = "$($context.GroupIds.foundation)/providers/Microsoft.HybridCompute/machines/hcinode1"
             $script:resources[$machineId].properties.agentVersion = '1.54.0'
             $runCommandName = $null
@@ -1508,8 +1515,8 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             }
             Mock Get-AzRoleAssignment {
                 @([pscustomobject] @{
-                        Scope = $context.GroupIds.foundation
-                        RoleDefinitionId = '/providers/Microsoft.Authorization/RoleDefinitions/cd570a14-e51a-42ad-bac8-bafd67325302'
+                        Scope = $script:diagnosticRoleScope
+                        RoleDefinitionId = "/providers/Microsoft.Authorization/RoleDefinitions/$script:diagnosticRoleId"
                     })
             }
             Mock Invoke-AzRestMethod {
@@ -1542,23 +1549,29 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
 
             $result.machineResourceId | Should -Be $machineId
             $result.workflowPrincipalId | Should -Be '88888888-8888-8888-8888-888888888888'
-            $result.roleDefinitionIds | Should -Contain 'cd570a14-e51a-42ad-bac8-bafd67325302'
+            $result.roleDefinitionIds | Should -Contain $roleId
             $result.executionState | Should -Be 'Succeeded'
             $result.checks[0].status | Should -Be 'Passed'
             $script:runCommandName | Should -Match '^avm-node-diag-[a-f0-9]{20}$'
             Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Method -eq 'PUT' }
         }
 
-        It 'Rejects node diagnostics without run-command RBAC before any command is started' {
+        It 'Rejects node diagnostics with <case> before any command is started' -TestCases @(
+            @{ case = 'Reader only'; roleId = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'; unrelatedScope = $false }
+            @{ case = 'Owner on an unrelated subscription'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; unrelatedScope = $true }
+        ) {
+            param ($roleId, $unrelatedScope)
             Add-Registry -State Preparing -FoundationState Provisioned
             Add-ReadyFoundation
+            $script:diagnosticRoleId = $roleId
+            $script:diagnosticRoleScope = $unrelatedScope ? '/subscriptions/99999999-9999-9999-9999-999999999999' : $context.GroupIds.foundation
             Mock Get-HciWorkflowIdentity {
                 @{ ClientId = '66666666-6666-6666-6666-666666666666'; PrincipalId = '88888888-8888-8888-8888-888888888888' }
             }
             Mock Get-AzRoleAssignment {
                 @([pscustomobject] @{
-                        Scope = $context.GroupIds.foundation
-                        RoleDefinitionId = '/providers/Microsoft.Authorization/RoleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7'
+                        Scope = $script:diagnosticRoleScope
+                        RoleDefinitionId = "/providers/Microsoft.Authorization/RoleDefinitions/$script:diagnosticRoleId"
                     })
             }
 
