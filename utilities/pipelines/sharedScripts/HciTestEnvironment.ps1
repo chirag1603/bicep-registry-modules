@@ -1653,7 +1653,12 @@ $checks = @(Test-SupportAksArcKnownIssues)
     }
     $deadline = [datetimeoffset]::UtcNow.AddMinutes(20)
     do {
-        $command = Get-HciArmResource -ResourceId $runCommandId -ApiVersion '2024-11-10-preview'
+        $command = Get-HciArmResource -ResourceId $runCommandId -ApiVersion '2024-11-10-preview' -AllowNotFound
+        if ($null -eq $command) {
+            Write-Verbose 'The submitted node diagnostic is not yet visible; waiting for the same command.'
+            Start-Sleep -Seconds 15
+            continue
+        }
         $provisioningState = [string] $command.properties.provisioningState
         $executionState = [string] $command.properties.instanceView.executionState
         if ($provisioningState -ceq 'Succeeded' -and

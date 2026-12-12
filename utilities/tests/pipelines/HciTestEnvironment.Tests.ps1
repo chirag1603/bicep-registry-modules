@@ -1500,13 +1500,15 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             @{ role = 'Azure Connected Machine Resource Administrator'; roleId = 'cd570a14-e51a-42ad-bac8-bafd67325302'; subscriptionScope = $false }
             @{ role = 'Contributor'; roleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c'; subscriptionScope = $false }
             @{ role = 'Owner'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true }
+            @{ role = 'Owner with delayed command visibility'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true; notFoundReadbacks = 2 }
         ) {
-            param ($role, $roleId, $subscriptionScope)
+            param ($role, $roleId, $subscriptionScope, $notFoundReadbacks = 0)
             Add-Registry -State Preparing -FoundationState Provisioned
             Add-ReadyImage
             Add-ReadyFoundation
             $script:diagnosticRoleId = $roleId
             $script:diagnosticRoleScope = $subscriptionScope ? "/subscriptions/$($context.SubscriptionId)" : $context.GroupIds.foundation
+            $script:remainingNotFoundReadbacks = $notFoundReadbacks
             $machineId = "$($context.GroupIds.foundation)/providers/Microsoft.HybridCompute/machines/hcinode1"
             $script:resources[$machineId].properties.agentVersion = '1.54.0'
             $runCommandName = $null
@@ -1538,6 +1540,11 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
                     return [pscustomobject] @{ StatusCode = 201; Content = '{}' }
                 }
                 $body = $script:resources[$id]
+                if ($Method -eq 'GET' -and $id -like "$machineId/runCommands/*" -and
+                    $null -ne $body -and $script:remainingNotFoundReadbacks -gt 0) {
+                    $script:remainingNotFoundReadbacks--
+                    return [pscustomobject] @{ StatusCode = 404; Content = @{ error = @{ code = 'ResourceNotFound'; target = $id } } | ConvertTo-Json }
+                }
                 if ($null -eq $body) {
                     return [pscustomobject] @{ StatusCode = 404; Content = @{ error = @{ code = 'ResourceNotFound'; target = $id } } | ConvertTo-Json }
                 }
@@ -1554,6 +1561,7 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             $result.checks[0].status | Should -Be 'Passed'
             $script:runCommandName | Should -Match '^avm-node-diag-[a-f0-9]{20}$'
             Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly -ParameterFilter { $Method -eq 'PUT' }
+            Should -Invoke Start-Sleep -Times $notFoundReadbacks -Exactly -ParameterFilter { $Seconds -eq 15 }
         }
 
         It 'Rejects node diagnostics with <case> before any command is started' -TestCases @(
