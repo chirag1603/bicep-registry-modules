@@ -1573,7 +1573,8 @@ function Test-HciNodeSupportDiagnostics {
     [CmdletBinding(SupportsShouldProcess)]
     param (
         [Parameter(Mandatory)] [hashtable] $Context,
-        [Parameter(Mandatory)] [guid] $ClientId
+        [Parameter(Mandatory)] [guid] $ClientId,
+        [switch] $CatalogOnly
     )
 
     $identity = Get-HciWorkflowIdentity -TenantId $Context.TenantId -ClientId $ClientId
@@ -1610,13 +1611,15 @@ function Test-HciNodeSupportDiagnostics {
         $agentVersion -lt [version] '1.33.0') {
         throw "The Azure Arc machine agent version [$(($machine.properties.agentVersion | Out-String).Trim())] does not support Run Command."
     }
-    $runCommandHash = Get-HciEnvironmentKey -Value "$($machineId.ToLowerInvariant())|SupportAksArc|$generation"
+    $diagnosticKind = $CatalogOnly ? 'CatalogSnapshotV1' : 'SupportAksArc'
+    $runCommandHash = Get-HciEnvironmentKey -Value "$($machineId.ToLowerInvariant())|$diagnosticKind|$generation"
     $runCommandName = "avm-node-diag-$($runCommandHash.Substring(0, 20))"
     $runCommandId = "$machineId/runCommands/$runCommandName"
     $existing = Get-HciArmResource -ResourceId $runCommandId -ApiVersion '2024-11-10-preview' -AllowNotFound
     if ($null -eq $existing) {
-        if (-not $PSCmdlet.ShouldProcess($machineId, 'Run one read-only Support.AksArc node diagnostic')) {
-            throw 'The read-only HCI node diagnostic was not started.'
+        $action = $CatalogOnly ? 'Read catalog status and operator pod metadata without installation' : 'Run one read-only Support.AksArc node diagnostic'
+        if (-not $PSCmdlet.ShouldProcess($machineId, $action)) {
+            throw 'The HCI node diagnostic was not started.'
         }
         $script = @'
 $ErrorActionPreference = 'Stop'
@@ -1637,6 +1640,80 @@ $checks = @(Test-SupportAksArcKnownIssues)
     })
 } | ConvertTo-Json -Depth 5 -Compress
 '@
+        if ($CatalogOnly) {
+            $expectedCustomLocation = "$($Context.GroupIds.foundation)/providers/Microsoft.ExtendedLocation/customLocations/$($Context.Config.customLocationName)"
+            $script = @'
+$ErrorActionPreference = 'Stop'
+$config = Get-MocConfig
+if ($null -eq $config -or [string]::IsNullOrWhiteSpace($config.installationPackageDir)) {
+    throw 'Get-MocConfig did not return the existing installation directory.'
+}
+$kubeconfig = Join-Path $config.installationPackageDir 'adminconfig'
+$kubectl = Join-Path $config.installationPackageDir 'kubectl.exe'
+if (-not (Test-Path -LiteralPath $kubeconfig -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $kubectl -PathType Leaf)) {
+    throw 'The existing admin kubeconfig or kubectl is missing; nothing was installed.'
+}
+$catalogJson = & $kubectl get hybridakskubernetesversions default --namespace default --kubeconfig $kubeconfig --request-timeout=30s -o json 2>$null
+if ($LASTEXITCODE -ne 0) { throw "Catalog GET failed with exit code [$LASTEXITCODE]." }
+$catalog = ($catalogJson -join "`n") | ConvertFrom-Json
+if ($catalog.metadata.name -cne 'default' -or $catalog.metadata.namespace -cne 'default' -or
+    [string]::IsNullOrWhiteSpace($catalog.status.provisioningStatus.status)) {
+    throw 'The catalog GET returned an unexpected identity or missing provisioning status.'
+}
+$podsJson = & $kubectl get pods --all-namespaces --kubeconfig $kubeconfig --request-timeout=30s -o json 2>$null
+if ($LASTEXITCODE -ne 0) { throw "Operator pod GET failed with exit code [$LASTEXITCODE]." }
+$pods = ($podsJson -join "`n") | ConvertFrom-Json
+$operatorPods = @(
+    foreach ($pod in $pods.items) {
+        foreach ($container in $pod.spec.containers) {
+            if ($container.image -match '/hybridaks-operator-(release|staging):') {
+                $containerStatus = @($pod.status.containerStatuses | Where-Object name -CEQ $container.name)
+                @{
+                    image = [string] $container.image
+                    phase = [string] $pod.status.phase
+                    ready = @($containerStatus | Where-Object ready -EQ $true).Count -eq 1
+                    restartCount = @($containerStatus | ForEach-Object restartCount)
+                }
+            }
+        }
+    }
+)
+if ($operatorPods.Count -eq 0) {
+    throw 'No hybridaks operator pod matched the expected image family.'
+}
+$linuxReadiness = @(
+    $catalog.status.kubernetesVersionListStatus.kubernetesVersionListProfile |
+        ForEach-Object patchVersions | ForEach-Object readiness | Where-Object osType -EQ 'Linux'
+)
+$snapshot = @{
+    resourceVersion = [string] $catalog.metadata.resourceVersion
+    generation = $catalog.metadata.generation
+    customLocationMatches = $catalog.metadata.annotations.'management.azure.com/extensionScope' -ieq '__EXPECTED_CUSTOM_LOCATION__'
+    operationPresent = -not [string]::IsNullOrWhiteSpace($catalog.status.provisioningStatus.operationId)
+    operationStartTime = $catalog.status.provisioningStatus.operationStartTime
+    operationLastModifiedTime = $catalog.status.provisioningStatus.operationLastModifiedTime
+    errorCode = [string] $catalog.status.provisioningStatus.error.code
+    linuxReadinessCount = $linuxReadiness.Count
+    linuxReadyCount = @($linuxReadiness | Where-Object ready -EQ $true).Count
+}
+@{
+    checks = @(
+        @{
+            test = 'CatalogSnapshot'
+            status = [string] $catalog.status.provisioningStatus.status
+            message = $snapshot | ConvertTo-Json -Compress
+        }
+        @{
+            test = 'HybridAksOperatorPods'
+            status = 'Observed'
+            message = ConvertTo-Json -InputObject $operatorPods -Depth 4 -Compress
+        }
+    )
+} | ConvertTo-Json -Depth 5 -Compress
+'@
+            $script = $script.Replace('__EXPECTED_CUSTOM_LOCATION__', $expectedCustomLocation.Replace("'", "''"))
+        }
         $payload = @{
             location = $Context.Config.location
             properties = @{
@@ -1648,7 +1725,7 @@ $checks = @(Test-SupportAksArcKnownIssues)
         $response = Invoke-AzRestMethod -Method PUT -Path "$runCommandId`?api-version=2024-11-10-preview" `
             -Payload $payload -ErrorAction Stop
         if ($response.StatusCode -notin @(200, 201, 202)) {
-            throw "The read-only HCI node diagnostic was not accepted [HTTP $($response.StatusCode)]."
+            throw "The HCI node diagnostic was not accepted [HTTP $($response.StatusCode)]."
         }
     }
     $deadline = [datetimeoffset]::UtcNow.AddMinutes(20)
@@ -1667,17 +1744,17 @@ $checks = @(Test-SupportAksArcKnownIssues)
                 $error = [string] $command.properties.instanceView.error
                 $error = [regex]::Replace($error, '(?i)https?://[^\s"'' ]+', '[redacted-uri]')
                 if ($error.Length -gt 1024) { $error = $error.Substring(0, 1024) }
-                throw "The read-only node diagnostic ended [$executionState] with exit code [$($command.properties.instanceView.exitCode)]: $error"
+                throw "The node diagnostic ended [$executionState] with exit code [$($command.properties.instanceView.exitCode)]: $error"
             }
             $output = [string] $command.properties.instanceView.output
             $parsed = $null
             try {
                 $parsed = $output | ConvertFrom-Json -AsHashtable -ErrorAction Stop
             } catch {
-                throw 'The read-only node diagnostic returned malformed or truncated output.'
+                throw 'The node diagnostic returned malformed or truncated output.'
             }
             if ($parsed.checks -isnot [array] -or $parsed.checks.Count -eq 0) {
-                throw 'The read-only node diagnostic returned no checks.'
+                throw 'The node diagnostic returned no checks.'
             }
             return [ordered] @{
                 machineResourceId = $machineId
@@ -1695,11 +1772,11 @@ $checks = @(Test-SupportAksArcKnownIssues)
             }
         }
         if ($provisioningState -cin @('Failed', 'Canceled', 'Cancelled')) {
-            throw "The read-only node diagnostic resource entered [$provisioningState]."
+            throw "The node diagnostic resource entered [$provisioningState]."
         }
         Start-Sleep -Seconds 15
     } while ([datetimeoffset]::UtcNow -lt $deadline)
-    throw 'The read-only HCI node diagnostic did not complete within 20 minutes.'
+    throw 'The HCI node diagnostic did not complete within 20 minutes.'
 }
 
 function Remove-HciClusterDeploymentAccess {

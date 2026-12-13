@@ -16,6 +16,7 @@
         [string] $ReceiptStorageAccountName,
         [string] $ExpectedCatalogReceiptETag,
         [string] $RecoveryRunIdentity,
+        [bool] $CatalogOnly = $false,
         [bool] $Recreate = $false,
         [bool] $AllowOwnerRecovery = $false,
         [bool] $Maintenance = $false
@@ -23,6 +24,9 @@
 
     if (-not $Maintenance) {
         throw 'Shared Azure Local preparation is available only through the dedicated setup workflow [platform.hci.prepare.yml].'
+    }
+    if ($CatalogOnly -and $Stage -cne 'DiagnoseNode') {
+        throw 'Catalog-only inspection is allowed only with explicit node diagnostics.'
     }
 
     . (Join-Path $PSScriptRoot 'HciTestEnvironment.ps1')
@@ -103,7 +107,7 @@
             if ($ClientId -eq [guid]::Empty) {
                 throw 'Node diagnostics require the exact configured workflow client ID.'
             }
-            return Test-HciNodeSupportDiagnostics -Context $context -ClientId $ClientId
+            return Test-HciNodeSupportDiagnostics -Context $context -ClientId $ClientId -CatalogOnly:$CatalogOnly
         }
         'DiagnoseCatalog' {
             return Get-HciCatalogRefreshDiagnostic -Context $context `

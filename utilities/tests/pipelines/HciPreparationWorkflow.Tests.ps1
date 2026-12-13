@@ -57,10 +57,13 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
             'status', 'diagnose', 'diagnose-node', 'diagnose-catalog', 'prepare', 'teardown', 'recreate',
             'refresh-catalog', 'recover-catalog-receipt', 'recover-lease'
         )
-        @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @('operation', 'receiptETag', 'resumeRunId')
+        @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @('catalogOnly', 'operation', 'receiptETag', 'resumeRunId')
         $invoke = $prepareSteps | Where-Object name -EQ 'Advance the recorded lifecycle operation'
         $invoke.env.HCI_RECREATE | Should -Be '${{ inputs.operation == ''recreate'' && (env.HCI_STAGE == ''Bootstrap'' || env.HCI_STAGE == ''Begin'') }}'
         $invoke.with.inlineScript | Should -Match ([regex]::Escape('-Maintenance:$true'))
+        $manual.on.workflow_dispatch.inputs.catalogOnly.default | Should -BeFalse
+        $invoke.with.inlineScript | Should -Match "HCI_STAGE -cne 'DiagnoseNode'"
+        $invoke.with.inlineScript | Should -Match 'Catalog node diagnostics are restricted'
     }
 
     It 'Pins public provider registration and lease actions to the same Tools revision' {
@@ -322,7 +325,7 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
 
     It 'Keeps private receipt storage out of HCI consumers' {
         $consumerScript | Should -Not -Match 'HciImageReceipt|ReceiptStorageAccountName'
-        @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @('operation', 'receiptETag', 'resumeRunId')
+        @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @('catalogOnly', 'operation', 'receiptETag', 'resumeRunId')
         ($manual | ConvertTo-Json -Depth 30) | Should -Not -Match 'upload-artifact|storageAccountKey|storageSasToken'
     }
 

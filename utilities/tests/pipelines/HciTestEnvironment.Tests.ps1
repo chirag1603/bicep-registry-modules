@@ -10,6 +10,13 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
         function Get-AzContext {}
         function Get-AzResourceProvider { param ($ProviderNamespace) }
         function Get-AzRoleAssignment { param ($ObjectId) }
+        function Get-MocConfig {}
+        function Invoke-TestCatalogKubectl {
+            param (
+                [string] $o,
+                [Parameter(ValueFromRemainingArguments)] [string[]] $Arguments
+            )
+        }
         function Set-AzContext { param ($SubscriptionId) }
         function Invoke-AzRestMethod { param ($Method, $Path, $Payload) }
         function New-AzResourceGroup { param ($Name, $Location, $Tag) }
@@ -724,6 +731,13 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
                 Recreate            = $false
                 Maintenance         = $true
             }
+        }
+
+        It 'Rejects catalog-only inspection outside node diagnostics before Azure access' {
+            { Invoke-HciPreparationStep @beginInput -CatalogOnly:$true } |
+                Should -Throw '*only with explicit node diagnostics*'
+            Should -Invoke Register-AvmProvider -Times 0 -Exactly
+            Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly
         }
 
         It 'Begins preparation with <recordCount> Registered resource-type rows per namespace' -ForEach @(
@@ -1496,13 +1510,14 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly -ParameterFilter { $Method -ne 'GET' }
         }
 
-        It 'Runs the read-only Support.AksArc checks once on the exact Arc node with <role>' -TestCases @(
+        It 'Runs the read-only checks once on the exact Arc node with <role>' -TestCases @(
             @{ role = 'Azure Connected Machine Resource Administrator'; roleId = 'cd570a14-e51a-42ad-bac8-bafd67325302'; subscriptionScope = $false }
             @{ role = 'Contributor'; roleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c'; subscriptionScope = $false }
             @{ role = 'Owner'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true }
             @{ role = 'Owner with delayed command visibility'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true; notFoundReadbacks = 2 }
+            @{ role = 'Owner opting in to catalog-only inspection'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true; catalogOnly = $true }
         ) {
-            param ($role, $roleId, $subscriptionScope, $notFoundReadbacks = 0)
+            param ($role, $roleId, $subscriptionScope, $notFoundReadbacks = 0, $catalogOnly = $false)
             Add-Registry -State Preparing -FoundationState Provisioned
             Add-ReadyImage
             Add-ReadyFoundation
@@ -1524,6 +1539,7 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             Mock Invoke-AzRestMethod {
                 $id = ($Path -split '\?')[0]
                 if ($Method -eq 'PUT' -and $id -like "$machineId/runCommands/*") {
+                    $script:nodeDiagnosticScript = ($Payload | ConvertFrom-Json).properties.source.script
                     $script:runCommandName = ($id -split '/')[-1]
                     $script:resources[$id] = @{
                         id = $id
@@ -1552,7 +1568,77 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             }
 
             $result = Test-HciNodeSupportDiagnostics -Context $context `
-                -ClientId '66666666-6666-6666-6666-666666666666'
+                -ClientId '66666666-6666-6666-6666-666666666666' -CatalogOnly:$catalogOnly
+
+            $script:nodeDiagnosticScript | Should -Not -Match 'Install-Module|Install-PackageProvider|Invoke-SupportAksArcRemediation'
+            if ($catalogOnly) {
+                $script:nodeDiagnosticScript | Should -Match 'get hybridakskubernetesversions default'
+                $script:nodeDiagnosticScript | Should -Not -Match 'Support\.AksArc|Get-Content'
+                $null = [scriptblock]::Create($script:nodeDiagnosticScript)
+                $originalHash = Get-HciEnvironmentKey -Value "$($machineId.ToLowerInvariant())|SupportAksArc|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                $result.runCommandName | Should -Not -Be "avm-node-diag-$($originalHash.Substring(0, 20))"
+                $resumed = Test-HciNodeSupportDiagnostics -Context $context `
+                    -ClientId '66666666-6666-6666-6666-666666666666' -CatalogOnly
+                $resumed.runCommandName | Should -Be $result.runCommandName
+
+                Mock Get-MocConfig { @{ installationPackageDir = $TestDrive } }
+                Mock Join-Path { 'Invoke-TestCatalogKubectl' } -ParameterFilter { $ChildPath -eq 'kubectl.exe' }
+                Mock Test-Path { $true } -ParameterFilter {
+                    $LiteralPath -eq 'Invoke-TestCatalogKubectl' -or $LiteralPath -like '*adminconfig'
+                }
+                $script:catalogGetExitCode = 0
+                $script:catalogCustomLocation = "$($context.GroupIds.foundation)/providers/Microsoft.ExtendedLocation/customLocations/$($context.Config.customLocationName)"
+                Mock Invoke-TestCatalogKubectl {
+                    if ($Arguments[0] -cne 'get') { throw 'Only GET is permitted.' }
+                    $global:LASTEXITCODE = 0
+                    if ($Arguments[1] -ceq 'hybridakskubernetesversions') {
+                        $global:LASTEXITCODE = $script:catalogGetExitCode
+                        return @{
+                            metadata = @{
+                                name = 'default'; namespace = 'default'; resourceVersion = '123'
+                                annotations = @{
+                                    'management.azure.com/extensionScope' = $script:catalogCustomLocation
+                                    'private-annotation' = 'private-sentinel'
+                                }
+                            }
+                            status = @{
+                                provisioningStatus = @{ status = 'Pending'; operationId = 'private-operation'; error = @{ message = 'private-sentinel' } }
+                                kubernetesVersionListStatus = @{
+                                    kubernetesVersionListProfile = @(@{ patchVersions = @(@{ readiness = @(@{ osType = 'Linux'; ready = $true }) }) })
+                                }
+                            }
+                        } | ConvertTo-Json -Depth 15 -Compress
+                    }
+                    if ($Arguments[1] -cne 'pods') { throw 'Unexpected GET resource.' }
+                    return @{
+                        items = @(
+                            @{
+                                metadata = @{ name = 'private-sentinel' }
+                                spec = @{ containers = @(@{ name = 'manager'; image = 'mcr.microsoft.com/aksarc/hybridaks-operator-release:6.0.144-official' }) }
+                                status = @{ phase = 'Running'; containerStatuses = @(@{ name = 'manager'; ready = $true; restartCount = 2 }) }
+                            }
+                            @{ spec = @{ containers = @(@{ name = 'unrelated'; image = 'private-sentinel' }) } }
+                        )
+                    } | ConvertTo-Json -Depth 10 -Compress
+                }
+                $diagnosticScript = [scriptblock]::Create($script:nodeDiagnosticScript)
+                $snapshotOutput = & $diagnosticScript
+                $snapshotOutput | Should -Not -Match 'private-sentinel|private-operation|/subscriptions/'
+                $checks = ($snapshotOutput | ConvertFrom-Json).checks
+                $checks[0].status | Should -Be 'Pending'
+                $snapshot = $checks[0].message | ConvertFrom-Json
+                $snapshot.customLocationMatches | Should -BeTrue
+                $snapshot.linuxReadyCount | Should -Be 1
+                $podSnapshot = @($checks[1].message | ConvertFrom-Json)
+                $podSnapshot.Count | Should -Be 1
+                $podSnapshot[0].restartCount[0] | Should -Be 2
+                $script:catalogGetExitCode = 1
+                try {
+                    { & $diagnosticScript } | Should -Throw '*Catalog GET failed*'
+                } finally {
+                    $global:LASTEXITCODE = 0
+                }
+            }
 
             $result.machineResourceId | Should -Be $machineId
             $result.workflowPrincipalId | Should -Be '88888888-8888-8888-8888-888888888888'

@@ -27,6 +27,11 @@ on:
         description: "Exact Pending receipt ETag from diagnose-catalog; required only for recover-catalog-receipt"
         type: string
         required: false
+      catalogOnly:
+        description: "Read catalog status and operator pod metadata without installing anything; fork diagnose-node only"
+        type: boolean
+        required: false
+        default: false
 permissions: {}
 
 jobs:
@@ -183,6 +188,7 @@ jobs:
           CI_KEY_VAULT_NAME: ${{ vars.CI_KEY_VAULT_NAME }}
           HCI_IMAGE_RECEIPT_STORAGE_ACCOUNT: ${{ vars.HCI_IMAGE_RECEIPT_STORAGE_ACCOUNT || secrets.HCI_IMAGE_RECEIPT_STORAGE_ACCOUNT }}
           HCI_CATALOG_RECEIPT_ETAG: ${{ inputs.receiptETag }}
+          HCI_CATALOG_ONLY: ${{ inputs.catalogOnly == true }}
           HCI_LEASE_STATE: ${{ steps.hci-lease-status.outputs.state }}
           HCI_LEASE_OWNER_HASH: ${{ steps.hci-lease-status.outputs.ownerHash }}
           HCI_LEASE_GENERATION: ${{ steps.hci-lease-status.outputs.generation }}
@@ -203,6 +209,12 @@ jobs:
               }
             }
             . (Join-Path $env:GITHUB_WORKSPACE 'utilities' 'pipelines' 'sharedScripts' 'Invoke-HciPreparationStep.ps1')
+            if ($env:HCI_CATALOG_ONLY -ceq 'true' -and
+                ($env:HCI_STAGE -cne 'DiagnoseNode' -or
+                 $env:GITHUB_REPOSITORY -cne 'chirag1603/bicep-registry-modules' -or
+                 $env:GITHUB_REF -cne 'refs/heads/users/chirag1603/hci-readonly-preflight')) {
+              throw 'Catalog node diagnostics are restricted to the approved fork branch.'
+            }
             $commit = git rev-parse HEAD
             if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the checked-out asset revision.' }
             if ($env:HCI_HOST_IMAGE_SOURCE -ceq 'managed') {
@@ -224,6 +236,7 @@ jobs:
               -GitHubVariables $env:AVM_CI_VARIABLES -GitHubSecrets $env:AVM_CI_SECRETS -KeyVaultName $env:CI_KEY_VAULT_NAME `
               -ReceiptStorageAccountName $env:HCI_IMAGE_RECEIPT_STORAGE_ACCOUNT `
               -ExpectedCatalogReceiptETag $env:HCI_CATALOG_RECEIPT_ETAG `
+              -CatalogOnly:($env:HCI_CATALOG_ONLY -ceq 'true') `
               -RecoveryRunIdentity "$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT" `
               -Recreate:([bool]::Parse($env:HCI_RECREATE)) `
               -AllowOwnerRecovery:($env:HCI_ALLOW_OWNER_RECOVERY -eq 'true') -Maintenance:$true
