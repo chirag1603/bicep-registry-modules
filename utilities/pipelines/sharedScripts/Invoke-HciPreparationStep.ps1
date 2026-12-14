@@ -1,7 +1,7 @@
 ﻿function Invoke-HciPreparationStep {
     [CmdletBinding()]
     param (
-        [Parameter(Mandatory)] [ValidateSet('Status', 'Diagnose', 'DiagnoseNode', 'DiagnoseCatalog', 'RecoverCatalogReceipt', 'RecoverLease', 'Bootstrap', 'Begin', 'ImageObserve', 'FoundationStart', 'FoundationObserve', 'RefreshCatalog', 'Ready', 'Teardown')] [string] $Stage,
+        [Parameter(Mandatory)] [ValidateSet('Status', 'Diagnose', 'DiagnoseNode', 'DiagnoseCatalog', 'CatalogDeploymentProbe', 'RecoverCatalogReceipt', 'RecoverLease', 'Bootstrap', 'Begin', 'ImageObserve', 'FoundationStart', 'FoundationObserve', 'RefreshCatalog', 'Ready', 'Teardown')] [string] $Stage,
         [Parameter(Mandatory)] [string] $RepoRootPath,
         [Parameter(Mandatory)] [string] $ModulePath,
         [Parameter(Mandatory)] [hashtable] $TestCase,
@@ -112,6 +112,11 @@
         'DiagnoseCatalog' {
             return Get-HciCatalogRefreshDiagnostic -Context $context `
                 -RunIdentity $RunIdentity -StorageAccountName $ReceiptStorageAccountName
+        }
+        'CatalogDeploymentProbe' {
+            . (Join-Path $PSScriptRoot 'Invoke-HciCatalogDeploymentProbe.ps1')
+            return Invoke-HciCatalogDeploymentProbe -Context $context -LeaseState $env:HCI_LEASE_STATE `
+                -LeaseOwner $env:HCI_LEASE_OWNER_HASH -LeaseGeneration $env:HCI_LEASE_GENERATION
         }
         'RecoverCatalogReceipt' {
             return Repair-HciCatalogRefreshReceipt -Context $context -RunIdentity $RunIdentity `

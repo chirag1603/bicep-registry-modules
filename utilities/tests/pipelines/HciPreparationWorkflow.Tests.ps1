@@ -42,7 +42,7 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
                 'job_bootstrap', 'job_begin', 'job_image_wait_1', 'job_image_wait_2', 'job_image_wait_3',
                 'job_foundation_start', 'job_foundation_wait_1', 'job_foundation_wait_2',
                 'job_foundation_wait_3', 'job_ready', 'job_catalog_refresh', 'job_status',
-                'job_node_diagnostic', 'job_catalog_receipt', 'job_recover_lease', 'job_teardown'
+                'job_node_diagnostic', 'job_catalog_receipt', 'job_catalog_probe', 'job_recover_lease', 'job_teardown'
             )) {
             $manual.jobs[$name].concurrency.group | Should -Be '${{ needs.job_select_subscription.outputs.environmentConcurrencyGroup }}'
             $manual.jobs[$name].concurrency.queue | Should -Be 'max'
@@ -54,7 +54,7 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
         @($manual.on.Keys) | Should -Be @('workflow_dispatch')
         $manual.on.workflow_dispatch.inputs.operation.default | Should -Be 'status'
         @($manual.on.workflow_dispatch.inputs.operation.options) | Should -Be @(
-            'status', 'diagnose', 'diagnose-node', 'diagnose-catalog', 'prepare', 'teardown', 'recreate',
+            'status', 'diagnose', 'diagnose-node', 'diagnose-catalog', 'probe-catalog-deployment', 'prepare', 'teardown', 'recreate',
             'refresh-catalog', 'recover-catalog-receipt', 'recover-lease'
         )
         @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @('catalogOnly', 'operation', 'receiptETag', 'resumeRunId')
@@ -64,6 +64,20 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
         $manual.on.workflow_dispatch.inputs.catalogOnly.default | Should -BeFalse
         $invoke.with.inlineScript | Should -Match "HCI_STAGE -cne 'DiagnoseNode'"
         $invoke.with.inlineScript | Should -Match 'Catalog node diagnostics are restricted'
+    }
+
+    It 'Isolates catalog deployment probes without releasing the lifecycle lease or refreshing its generation' {
+        $job = $manual.jobs.job_catalog_probe
+        $job.if | Should -Match "inputs.operation == 'probe-catalog-deployment'"
+        $job.if | Should -Match "github.repository == 'chirag1603/bicep-registry-modules'"
+        $job.if | Should -Match "github.ref == 'refs/heads/users/chirag1603/hci-readonly-preflight'"
+        $job.env.HCI_RESUME_RUN_ID | Should -Be '${{ inputs.resumeRunId }}'
+        $job.env.HCI_STAGE | Should -Be 'CatalogDeploymentProbe'
+        $acquire = $job.steps | Where-Object name -EQ 'Acquire the shared environment lease'
+        $acquire.with.refreshGeneration | Should -Match "HCI_STAGE != 'CatalogDeploymentProbe'"
+        $release = $job.steps | Where-Object name -EQ 'Release the shared environment lease'
+        $release.if | Should -Not -Match 'CatalogDeploymentProbe'
+        ($job.steps | Where-Object id -EQ subscription).run | Should -Match "'CatalogDeploymentProbe'.*-and -not.*HCI_RESUME_RUN_ID"
     }
 
     It 'Pins public provider registration and lease actions to the same Tools revision' {
@@ -288,7 +302,7 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
             })
         $acquire.Count | Should -Be 2
         $acquire.with.refreshGeneration | Should -Be @(
-            '${{ env.HCI_STAGE != ''RefreshCatalog'' && env.HCI_STAGE != ''RecoverCatalogReceipt'' }}',
+            '${{ env.HCI_STAGE != ''RefreshCatalog'' && env.HCI_STAGE != ''RecoverCatalogReceipt'' && env.HCI_STAGE != ''CatalogDeploymentProbe'' }}',
             'true'
         )
         ($acquire | Where-Object name -EQ 'Acquire the shared environment lease').if | Should -Match "HCI_STAGE != 'DiagnoseCatalog'"

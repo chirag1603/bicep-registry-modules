@@ -36,6 +36,38 @@ Describe 'Shared Azure Local Kubernetes node-image readiness' {
         }
     }
 
+    It 'Inspects a terminal <state> snapshot without refreshing or returning normal readiness outputs' -ForEach @(
+        @{ state = 'Succeeded' }
+        @{ state = 'Failed' }
+    ) {
+        $script:responses.Enqueue((New-Response (New-Catalog -State $state)))
+        . $scriptPath -CustomLocationResourceId $customLocationId -InspectOnly
+        $DeploymentScriptOutputs.catalogState | Should -Be $state
+        $DeploymentScriptOutputs.reportedVersion | Should -Be '1.32.6'
+        $DeploymentScriptOutputs.reportedReady | Should -BeTrue
+        $DeploymentScriptOutputs.ContainsKey('kubernetesVersion') | Should -BeFalse
+        $script:requests.Count | Should -Be 1
+        $script:requests[0] | Should -BeLike 'GET *'
+    }
+
+    It 'Rejects nonterminal or unknown snapshot <state> without a PUT' -ForEach @(
+        @{ state = 'Pending' }
+        @{ state = 'Updating' }
+        @{ state = 'Unknown' }
+    ) {
+        $script:responses.Enqueue((New-Response (New-Catalog -State $state)))
+        { . $scriptPath -CustomLocationResourceId $customLocationId -InspectOnly } | Should -Throw '*requires a terminal*'
+        $script:requests.Count | Should -Be 1
+    }
+
+    It 'Reports false readiness without manufacturing success in inspection mode' {
+        $script:responses.Enqueue((New-Response (New-Catalog -State Failed -Ready $false)))
+        . $scriptPath -CustomLocationResourceId $customLocationId -InspectOnly
+        $DeploymentScriptOutputs.reportedReady | Should -BeFalse
+        $DeploymentScriptOutputs.ContainsKey('kubernetesVersion') | Should -BeFalse
+        $script:requests.Count | Should -Be 1
+    }
+
     It 'Refreshes cached readiness non-destructively and returns the highest stable Linux/CBLMariner version' {
         $script:responses.Enqueue((New-Response (New-Catalog)))
         $script:responses.Enqueue((New-Response (New-Catalog) 201))
