@@ -1611,7 +1611,7 @@ function Test-HciNodeSupportDiagnostics {
         $agentVersion -lt [version] '1.33.0') {
         throw "The Azure Arc machine agent version [$(($machine.properties.agentVersion | Out-String).Trim())] does not support Run Command."
     }
-    $diagnosticKind = $CatalogOnly ? 'CatalogSnapshotV1' : 'SupportAksArc'
+    $diagnosticKind = $CatalogOnly ? 'CatalogSnapshotV2' : 'SupportAksArc'
     $runCommandHash = Get-HciEnvironmentKey -Value "$($machineId.ToLowerInvariant())|$diagnosticKind|$generation"
     $runCommandName = "avm-node-diag-$($runCommandHash.Substring(0, 20))"
     $runCommandId = "$machineId/runCommands/$runCommandName"
@@ -1644,15 +1644,21 @@ $checks = @(Test-SupportAksArcKnownIssues)
             $expectedCustomLocation = "$($Context.GroupIds.foundation)/providers/Microsoft.ExtendedLocation/customLocations/$($Context.Config.customLocationName)"
             $script = @'
 $ErrorActionPreference = 'Stop'
-$config = Get-MocConfig
+$config = Get-MocConfig 3>$null
 if ($null -eq $config -or [string]::IsNullOrWhiteSpace($config.installationPackageDir)) {
     throw 'Get-MocConfig did not return the existing installation directory.'
 }
-$kubeconfig = Join-Path $config.installationPackageDir 'adminconfig'
+$arcConfig = Get-ArcHciConfig 3>$null
+if ($null -eq $arcConfig -or [string]::IsNullOrWhiteSpace($arcConfig.workingDir)) {
+    throw 'Get-ArcHciConfig did not return the existing appliance working directory.'
+}
+$kubeconfig = Join-Path $arcConfig.workingDir 'kubeconfig'
+if (-not (Test-Path -LiteralPath $kubeconfig -PathType Leaf)) {
+    throw 'The existing appliance kubeconfig is missing from the configured Arc working directory.'
+}
 $kubectl = Join-Path $config.installationPackageDir 'kubectl.exe'
-if (-not (Test-Path -LiteralPath $kubeconfig -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $kubectl -PathType Leaf)) {
-    throw 'The existing admin kubeconfig or kubectl is missing; nothing was installed.'
+if (-not (Test-Path -LiteralPath $kubectl -PathType Leaf)) {
+    $kubectl = (Get-Command kubectl.exe -CommandType Application -ErrorAction Stop).Source
 }
 $catalogJson = & $kubectl get hybridakskubernetesversions default --namespace default --kubeconfig $kubeconfig --request-timeout=30s -o json 2>$null
 if ($LASTEXITCODE -ne 0) { throw "Catalog GET failed with exit code [$LASTEXITCODE]." }
@@ -1730,11 +1736,20 @@ $snapshot = @{
     }
     $deadline = [datetimeoffset]::UtcNow.AddMinutes(20)
     do {
-        $command = Get-HciArmResource -ResourceId $runCommandId -ApiVersion '2024-11-10-preview' -AllowNotFound
-        if ($null -eq $command) {
+        $response = Invoke-AzRestMethod -Method GET -Path "$runCommandId`?api-version=2024-11-10-preview" -ErrorAction Stop
+        # After acceptance, a 404 means keep observing this command, never submit it again.
+        if ($response.StatusCode -isnot [array] -and $response.StatusCode -eq 404) {
             Write-Verbose 'The submitted node diagnostic is not yet visible; waiting for the same command.'
             Start-Sleep -Seconds 15
             continue
+        }
+        if ($response.StatusCode -is [array] -or $response.StatusCode -ne 200) {
+            throw "The submitted node diagnostic cannot be observed [HTTP $($response.StatusCode)]."
+        }
+        $command = $response.Content | ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop
+        if ($command -isnot [System.Collections.IDictionary] -or $command.error -or
+            $command.id -isnot [string] -or $command.id -ine $runCommandId) {
+            throw 'The submitted node diagnostic returned an invalid resource identity.'
         }
         $provisioningState = [string] $command.properties.provisioningState
         $executionState = [string] $command.properties.instanceView.executionState

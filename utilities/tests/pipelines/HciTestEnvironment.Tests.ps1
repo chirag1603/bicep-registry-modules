@@ -11,6 +11,7 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
         function Get-AzResourceProvider { param ($ProviderNamespace) }
         function Get-AzRoleAssignment { param ($ObjectId) }
         function Get-MocConfig {}
+        function Get-ArcHciConfig {}
         function Invoke-TestCatalogKubectl {
             param (
                 [string] $o,
@@ -1515,15 +1516,17 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             @{ role = 'Contributor'; roleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c'; subscriptionScope = $false }
             @{ role = 'Owner'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true }
             @{ role = 'Owner with delayed command visibility'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true; notFoundReadbacks = 2 }
+            @{ role = 'Owner with unclassified post-submit 404'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true; notFoundReadbacks = 2; unclassifiedNotFound = $true }
             @{ role = 'Owner opting in to catalog-only inspection'; roleId = '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'; subscriptionScope = $true; catalogOnly = $true }
         ) {
-            param ($role, $roleId, $subscriptionScope, $notFoundReadbacks = 0, $catalogOnly = $false)
+            param ($role, $roleId, $subscriptionScope, $notFoundReadbacks = 0, $catalogOnly = $false, $unclassifiedNotFound = $false)
             Add-Registry -State Preparing -FoundationState Provisioned
             Add-ReadyImage
             Add-ReadyFoundation
             $script:diagnosticRoleId = $roleId
             $script:diagnosticRoleScope = $subscriptionScope ? "/subscriptions/$($context.SubscriptionId)" : $context.GroupIds.foundation
             $script:remainingNotFoundReadbacks = $notFoundReadbacks
+            $script:unclassifiedNotFound = $unclassifiedNotFound
             $machineId = "$($context.GroupIds.foundation)/providers/Microsoft.HybridCompute/machines/hcinode1"
             $script:resources[$machineId].properties.agentVersion = '1.54.0'
             $runCommandName = $null
@@ -1559,6 +1562,9 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
                 if ($Method -eq 'GET' -and $id -like "$machineId/runCommands/*" -and
                     $null -ne $body -and $script:remainingNotFoundReadbacks -gt 0) {
                     $script:remainingNotFoundReadbacks--
+                    if ($script:unclassifiedNotFound) {
+                        return [pscustomobject] @{ StatusCode = 404; Content = 'Not Found' }
+                    }
                     return [pscustomobject] @{ StatusCode = 404; Content = @{ error = @{ code = 'ResourceNotFound'; target = $id } } | ConvertTo-Json }
                 }
                 if ($null -eq $body) {
@@ -1581,15 +1587,27 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
                     -ClientId '66666666-6666-6666-6666-666666666666' -CatalogOnly
                 $resumed.runCommandName | Should -Be $result.runCommandName
 
-                Mock Get-MocConfig { @{ installationPackageDir = $TestDrive } }
+                Mock Get-MocConfig {
+                    Write-Warning 'private-import-warning'
+                    @{ installationPackageDir = $TestDrive }
+                }
+                Mock Get-ArcHciConfig {
+                    Write-Warning 'private-import-warning'
+                    @{ workingDir = Join-Path $TestDrive 'Appliance' }
+                }
                 Mock Join-Path { 'Invoke-TestCatalogKubectl' } -ParameterFilter { $ChildPath -eq 'kubectl.exe' }
+                $script:missingApplianceKubeconfig = $false
                 Mock Test-Path { $true } -ParameterFilter {
-                    $LiteralPath -eq 'Invoke-TestCatalogKubectl' -or $LiteralPath -like '*adminconfig'
+                    $LiteralPath -eq 'Invoke-TestCatalogKubectl'
+                }
+                Mock Test-Path { -not $script:missingApplianceKubeconfig } -ParameterFilter {
+                    $LiteralPath -like '*Appliance*kubeconfig'
                 }
                 $script:catalogGetExitCode = 0
                 $script:catalogCustomLocation = "$($context.GroupIds.foundation)/providers/Microsoft.ExtendedLocation/customLocations/$($context.Config.customLocationName)"
                 Mock Invoke-TestCatalogKubectl {
                     if ($Arguments[0] -cne 'get') { throw 'Only GET is permitted.' }
+                    $Arguments | Should -Contain (Join-Path $TestDrive 'Appliance' 'kubeconfig')
                     $global:LASTEXITCODE = 0
                     if ($Arguments[1] -ceq 'hybridakskubernetesversions') {
                         $global:LASTEXITCODE = $script:catalogGetExitCode
@@ -1622,8 +1640,8 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
                     } | ConvertTo-Json -Depth 10 -Compress
                 }
                 $diagnosticScript = [scriptblock]::Create($script:nodeDiagnosticScript)
-                $snapshotOutput = & $diagnosticScript
-                $snapshotOutput | Should -Not -Match 'private-sentinel|private-operation|/subscriptions/'
+                $snapshotOutput = & $diagnosticScript 3>&1
+                $snapshotOutput | Should -Not -Match 'private-sentinel|private-operation|private-import-warning|/subscriptions/'
                 $checks = ($snapshotOutput | ConvertFrom-Json).checks
                 $checks[0].status | Should -Be 'Pending'
                 $snapshot = $checks[0].message | ConvertFrom-Json
@@ -1632,6 +1650,9 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
                 $podSnapshot = @($checks[1].message | ConvertFrom-Json)
                 $podSnapshot.Count | Should -Be 1
                 $podSnapshot[0].restartCount[0] | Should -Be 2
+                $script:missingApplianceKubeconfig = $true
+                { & $diagnosticScript } | Should -Throw '*appliance kubeconfig is missing*'
+                $script:missingApplianceKubeconfig = $false
                 $script:catalogGetExitCode = 1
                 try {
                     { & $diagnosticScript } | Should -Throw '*Catalog GET failed*'
