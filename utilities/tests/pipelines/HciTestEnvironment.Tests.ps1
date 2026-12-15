@@ -3184,6 +3184,38 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             Should -Invoke Start-HciEnvironmentFoundation -Times 0 -Exactly
         }
 
+        It 'Limits the managed-image consumer override to <case>' -ForEach @(
+            @{ case = 'approved fork'; repository = 'chirag1603/bicep-registry-modules'; ref = 'refs/heads/users/chirag1603/hci-readonly-preflight'; mode = 'managed'; allowed = $true }
+            @{ case = 'not upstream'; repository = 'Azure/bicep-registry-modules'; ref = 'refs/heads/users/chirag1603/hci-readonly-preflight'; mode = 'managed'; allowed = $false }
+            @{ case = 'not another branch'; repository = 'chirag1603/bicep-registry-modules'; ref = 'refs/heads/main'; mode = 'managed'; allowed = $false }
+            @{ case = 'not an unknown mode'; repository = 'chirag1603/bicep-registry-modules'; ref = 'refs/heads/users/chirag1603/hci-readonly-preflight'; mode = 'unknown'; allowed = $false }
+        ) {
+            Add-Registry -State Idle -FoundationState Ready
+            Add-ReadyImage
+            Add-ReadyFoundation
+            $savedRepository = $env:GITHUB_REPOSITORY
+            $savedRef = $env:GITHUB_REF
+            try {
+                $env:GITHUB_REPOSITORY = $repository
+                $env:GITHUB_REF = $ref
+                $consumerInput.GitHubVariables = @{ HCI_HOST_IMAGE_SOURCE = $mode } | ConvertTo-Json -Compress
+                $consumerInput.GitHubSecrets = '{"CI_HCIHOSTIMAGEREFERENCEID":"/legacy-image-must-not-be-used","CI_ARBLOCALADMINANDDEPLOYMENTUSERPASS":"credential-not-saved"}'
+                if ($allowed) {
+                    Initialize-HciTestConsumer @consumerInput
+                    $savedContext = Get-Content (Join-Path $runnerTemp 'avm-hci-test-context.json') -Raw | ConvertFrom-Json -AsHashtable
+                    $savedContext.ExternalImage | Should -BeFalse
+                    $savedContext.ImageVersionResourceId | Should -Be $context.ImageVersionResourceId
+                    $savedContext.OwnedGroupIds | Should -Be $context.OwnedGroupIds
+                } else {
+                    { Initialize-HciTestConsumer @consumerInput } | Should -Throw '*restricted to the approved fork branch*'
+                    Should -Invoke Update-AzTag -Times 0 -Exactly
+                }
+            } finally {
+                $env:GITHUB_REPOSITORY = $savedRepository
+                $env:GITHUB_REF = $savedRef
+            }
+        }
+
         It 'Injects the pinned version only for an AKS consumer and rechecks before acquisition' {
             $consumerInput.ModulePath = 'avm/res/hybrid-container-service/provisioned-cluster-instance'
             Add-Registry -State Idle -FoundationState Ready

@@ -76,6 +76,17 @@ function Initialize-HciTestConsumer {
         (-not $imageOnly -and -not $definitions.ContainsKey('preparedHciEnvironment'))) {
         throw 'This reserved test is not wired to consume the prepared environment.'
     }
+    $ciVariables = [string]::IsNullOrWhiteSpace($GitHubVariables) ? @{} : (ConvertFrom-Json $GitHubVariables -AsHashtable)
+    if (-not [string]::IsNullOrEmpty($ciVariables.HCI_HOST_IMAGE_SOURCE)) {
+        if ($ciVariables.HCI_HOST_IMAGE_SOURCE -cne 'managed' -or
+            $env:GITHUB_REPOSITORY -cne 'chirag1603/bicep-registry-modules' -or
+            $env:GITHUB_REF -cne 'refs/heads/users/chirag1603/hci-readonly-preflight') {
+            throw 'The managed-image consumer override is restricted to the approved fork branch.'
+        }
+        $ciSecrets = [string]::IsNullOrWhiteSpace($GitHubSecrets) ? @{} : (ConvertFrom-Json $GitHubSecrets -AsHashtable)
+        $ciSecrets['CI_HCIHOSTIMAGEREFERENCEID'] = ''
+        $GitHubSecrets = ConvertTo-Json -InputObject $ciSecrets -Compress
+    }
     $parameters = Get-CIParameterMap -TemplateParameters $definitions -TemplateDefinitions ($template.definitions ?? @{}) `
         -GitHubVariables $GitHubVariables -GitHubSecrets $GitHubSecrets -KeyVaultName $KeyVaultName
     $hciParameters = Get-HciEnvironmentParameterMap -GitHubVariables $GitHubVariables `
