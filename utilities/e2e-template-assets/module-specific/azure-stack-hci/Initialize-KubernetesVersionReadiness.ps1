@@ -117,7 +117,7 @@ function Get-KubernetesVersionReadiness {
         if ($minor.Contains('isPreview') -and $minor.isPreview -isnot [bool]) {
             throw "Kubernetes minor [$($minor.version)] has malformed preview metadata."
         }
-        if (($Version -eq [version] '0.0.0' -or $RequireStableVersion) -and $minor.isPreview -eq $true) {
+        if (($Version -eq [version] '0.0.0' -or $RequireStableVersion) -and $minor['isPreview'] -eq $true) {
             continue
         }
         if ($minor.patchVersions -isnot [System.Collections.IDictionary] -or $minor.patchVersions.Count -eq 0) {
@@ -153,7 +153,7 @@ function Get-KubernetesVersionReadiness {
     return @{
         Version = $selectedVersion
         Ready   = $readiness[0].ready
-        Detail  = $readiness[0].errorMessage
+        Detail  = $readiness[0]['errorMessage']
     }
 }
 

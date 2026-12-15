@@ -3184,6 +3184,23 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             Should -Invoke Start-HciEnvironmentFoundation -Times 0 -Exactly
         }
 
+        It 'Accepts omitted optional CI inputs under the standard runtime strict mode' {
+            Add-Registry -State Idle -FoundationState Ready
+            Add-ReadyImage
+            Add-ReadyFoundation
+
+            & {
+                Set-StrictMode -Version 3.0
+                Initialize-HciTestConsumer @consumerInput
+            }
+
+            $contextFile = Join-Path $runnerTemp 'avm-hci-test-context.json'
+            $contextFile | Should -Exist
+            $script:resources[$context.GroupIds.control].tags['avm-state'] | Should -Be 'InUse'
+            Complete-HciTestConsumer -ContextFile $contextFile -DeploymentOutcome success -CleanupStatus confirmed
+            $script:resources[$context.GroupIds.control].tags['avm-state'] | Should -Be 'Idle'
+        }
+
         It 'Limits the managed-image consumer override to <case>' -ForEach @(
             @{ case = 'approved fork'; repository = 'chirag1603/bicep-registry-modules'; ref = 'refs/heads/users/chirag1603/hci-readonly-preflight'; mode = 'managed'; allowed = $true }
             @{ case = 'not upstream'; repository = 'Azure/bicep-registry-modules'; ref = 'refs/heads/users/chirag1603/hci-readonly-preflight'; mode = 'managed'; allowed = $false }

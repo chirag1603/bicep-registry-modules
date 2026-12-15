@@ -38,7 +38,7 @@ function Initialize-HciTestConsumer {
     )
 
     $TestCase = [hashtable]::new($TestCase, [StringComparer]::OrdinalIgnoreCase)
-    if ($TestCase.e2eIgnore -eq $true) { throw 'An ignored test cannot acquire shared environment ownership.' }
+    if ($TestCase['e2eIgnore'] -eq $true) { throw 'An ignored test cannot acquire shared environment ownership.' }
     $subscription = Get-HciTestSubscription -ModulePath $ModulePath -TestSubscriptionIds $TestSubscriptionIds `
         -SubscriptionIndex $TestCase.subscriptionIndex -SubscriptionKey $TestCase.subscriptionKey -RepoRootPath $RepoRootPath
     if ($TestCase.environmentConcurrencyGroup -cne "avm-hci-$($subscription.key)") {
@@ -68,7 +68,7 @@ function Initialize-HciTestConsumer {
     } else {
         $template = Get-Content -LiteralPath $templatePath -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable
     }
-    $definitions = $template.parameters ?? @{}
+    $definitions = $template['parameters'] ?? @{}
     $capabilities = @(Get-HciModuleReadinessCapabilities -ModulePath $ModulePath)
     $imageOnly = 'Foundation' -cnotin $capabilities
     if (-not $definitions.ContainsKey('resourceGroupName') -or
@@ -77,8 +77,8 @@ function Initialize-HciTestConsumer {
         throw 'This reserved test is not wired to consume the prepared environment.'
     }
     $ciVariables = [string]::IsNullOrWhiteSpace($GitHubVariables) ? @{} : (ConvertFrom-Json $GitHubVariables -AsHashtable)
-    if (-not [string]::IsNullOrEmpty($ciVariables.HCI_HOST_IMAGE_SOURCE)) {
-        if ($ciVariables.HCI_HOST_IMAGE_SOURCE -cne 'managed' -or
+    if (-not [string]::IsNullOrEmpty($ciVariables['HCI_HOST_IMAGE_SOURCE'])) {
+        if ($ciVariables['HCI_HOST_IMAGE_SOURCE'] -cne 'managed' -or
             $env:GITHUB_REPOSITORY -cne 'chirag1603/bicep-registry-modules' -or
             $env:GITHUB_REF -cne 'refs/heads/users/chirag1603/hci-readonly-preflight') {
             throw 'The managed-image consumer override is restricted to the approved fork branch.'
@@ -87,11 +87,11 @@ function Initialize-HciTestConsumer {
         $ciSecrets['CI_HCIHOSTIMAGEREFERENCEID'] = ''
         $GitHubSecrets = ConvertTo-Json -InputObject $ciSecrets -Compress
     }
-    $parameters = Get-CIParameterMap -TemplateParameters $definitions -TemplateDefinitions ($template.definitions ?? @{}) `
+    $parameters = Get-CIParameterMap -TemplateParameters $definitions -TemplateDefinitions ($template['definitions'] ?? @{}) `
         -GitHubVariables $GitHubVariables -GitHubSecrets $GitHubSecrets -KeyVaultName $KeyVaultName
     $hciParameters = Get-HciEnvironmentParameterMap -GitHubVariables $GitHubVariables `
         -GitHubSecrets $GitHubSecrets -KeyVaultName $KeyVaultName
-    $externalImageId = $hciParameters.hciHostImageReferenceId
+    $externalImageId = $hciParameters['hciHostImageReferenceId']
     if ($externalImageId -is [securestring]) {
         $externalImageId = ([pscredential]::new('ci', $externalImageId)).GetNetworkCredential().Password
     }
@@ -99,7 +99,7 @@ function Initialize-HciTestConsumer {
     $context = Get-HciEnvironmentContext -RepoRootPath $RepoRootPath -SubscriptionId $subscription.id `
         -TenantId $TenantId -Owner $owner -HciHostImageReferenceId $externalImageId
     $testGroupName = "dep-avm-hci-$($owner.Substring(0, 20))"
-    if ($parameters.resourceGroupName -and $parameters.resourceGroupName -cne $testGroupName) {
+    if ($parameters['resourceGroupName'] -and $parameters['resourceGroupName'] -cne $testGroupName) {
         throw 'Reserved Azure Local tests cannot override their per-run disposable resource group.'
     }
     $context.TestResourceGroupId = "/subscriptions/$($context.SubscriptionId)/resourceGroups/$testGroupName"
@@ -136,7 +136,7 @@ function Initialize-HciTestConsumer {
     Write-HciConsumerContext -Path $contextFile -Context $context
     $data = Get-ModuleDeploymentData -FilePath $dataFile
     $null = Resolve-ModuleDeploymentParameterOverride -ParameterOverrides $data.ParameterOverrides `
-        -TemplateParameters $definitions -TemplateDefinitions ($template.definitions ?? @{})
+        -TemplateParameters $definitions -TemplateDefinitions ($template['definitions'] ?? @{})
     $context.EnvironmentAcquireAttempted = $true
     Write-HciConsumerContext -Path $contextFile -Context $context
     $null = Enter-HciEnvironmentTest -Context $context -Capabilities $capabilities

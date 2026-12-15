@@ -71,8 +71,11 @@ Describe 'Shared Azure Local Kubernetes node-image readiness' {
 
     It 'Reuses a Failed snapshot only under the explicit policy without any writes' {
         $script:responses.Enqueue((New-Response (New-Catalog -State Failed)))
-        $result = Get-HciKubernetesVersionReadiness -Context @{ AssetRoot = Split-Path $scriptPath } `
-            -CustomLocationResourceId $customLocationId -CatalogMode UseExistingReadyVersion -KubernetesVersion '1.32.5'
+        $result = & {
+            Set-StrictMode -Version 3.0
+            Get-HciKubernetesVersionReadiness -Context @{ AssetRoot = Split-Path $scriptPath } `
+                -CustomLocationResourceId $customLocationId -CatalogMode UseExistingReadyVersion -KubernetesVersion '1.32.5'
+        }
         $result.Version | Should -Be '1.32.5'
         $result.CatalogState | Should -Be 'Failed'
         $script:requests.Count | Should -Be 1

@@ -196,7 +196,7 @@ function Get-HciArmResource {
     if ($response.StatusCode -is [array] -or $content -isnot [System.Collections.IDictionary]) {
         throw "Cannot verify Azure Local resource [$ResourceId]: malformed ARM response."
     }
-    if ($content.tags -is [System.Collections.IDictionary]) {
+    if ($content['tags'] -is [System.Collections.IDictionary]) {
         foreach ($name in @($content.tags.Keys)) {
             if ($content.tags[$name] -is [datetime] -or $content.tags[$name] -is [datetimeoffset]) {
                 $content.tags[$name] = ([datetimeoffset] $content.tags[$name]).ToUniversalTime().ToString('o')
@@ -210,14 +210,15 @@ function Get-HciArmResource {
     } else {
         @('ResourceNotFound', 'ResourceGroupNotFound')
     }
-    $errorTarget = $content.error.target
+    $armError = $content['error']
+    $errorTarget = $armError -is [System.Collections.IDictionary] ? $armError['target'] : $null
     if ($AllowNotFound -and $response.StatusCode -eq 404 -and
-        $content.error.code -in $notFoundCodes -and
+        $armError -is [System.Collections.IDictionary] -and $armError['code'] -in $notFoundCodes -and
         ($null -eq $errorTarget -or ($errorTarget -is [string] -and ($errorTarget -eq '' -or $errorTarget -ieq $ResourceId)))) {
         return $null
     }
     if ($response.StatusCode -ne 200 -or
-        $content.error -or $content.id -isnot [string] -or $content.id -ine $ResourceId) {
+        $armError -or $content['id'] -isnot [string] -or $content['id'] -ine $ResourceId) {
         throw "Cannot verify Azure Local resource [$ResourceId]: HTTP [$($response.StatusCode)]."
     }
     return $content
@@ -1187,9 +1188,9 @@ function Get-HciEnvironmentReadiness {
         $extension = Get-HciArmResource -ResourceId $extensionId -ApiVersion '2023-05-01'
         if ($extension.properties.provisioningState -cne 'Succeeded') { throw 'A custom-location extension is not ready.' }
         $result.ExtensionVersions += [ordered] @{
-            extensionType = [string] $extension.properties.extensionType
-            requestedVersion = [string] $extension.properties.version
-            currentVersion = [string] $extension.properties.currentVersion
+            extensionType = [string] $extension.properties['extensionType']
+            requestedVersion = [string] $extension.properties['version']
+            currentVersion = [string] $extension.properties['currentVersion']
             provisioningState = [string] $extension.properties.provisioningState
         }
     }
