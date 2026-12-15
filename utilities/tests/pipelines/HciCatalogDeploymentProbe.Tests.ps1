@@ -171,6 +171,13 @@ Describe 'Isolated fork catalog deployment probe' {
         Test-Path -LiteralPath (Split-Path $script:keyPath) | Should -BeFalse
     }
 
+    It 'Reports ARM submission error details without retrying' {
+        Mock Invoke-AzRestMethod { @{ StatusCode = 400; Content = '{"error":{"code":"InvalidTemplate","message":"Invalid conditional reference."}}' } }
+        { Invoke-HciCatalogDeploymentProbe @probeInput } | Should -Throw '*InvalidTemplate*Invalid conditional reference*'
+        Should -Invoke Invoke-AzRestMethod -Times 1
+        Test-Path -LiteralPath (Split-Path $script:keyPath) | Should -BeFalse
+    }
+
     It 'Requires actual instance readiness after ARM success' {
         $script:instanceState = 'Failed'
         { Invoke-HciCatalogDeploymentProbe @probeInput } | Should -Throw '*not verified ready*'

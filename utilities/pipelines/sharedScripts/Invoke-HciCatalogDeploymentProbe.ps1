@@ -99,7 +99,8 @@ function Invoke-HciCatalogDeploymentProbe {
             ConvertTo-Json -Depth 100 -Compress
         $submitted = Invoke-AzRestMethod -Method PUT -Path "${deploymentId}?api-version=2022-09-01" -Payload $payload -ErrorAction Stop
         if ($submitted.StatusCode -notin @(200, 201, 202)) {
-            throw "Probe submission failed with HTTP [$($submitted.StatusCode)]; inspect the isolated deployment before any retry."
+            $failure = ConvertFrom-Json -InputObject $submitted.Content -AsHashtable -ErrorAction Stop
+            throw "Probe submission failed with HTTP [$($submitted.StatusCode)]: [$($failure.error.code)] $($failure.error.message). Inspect the isolated deployment before any retry."
         }
         $operation = ConvertFrom-Json -InputObject $submitted.Content -AsHashtable -ErrorAction Stop
         $correlationId = [string] $operation.properties.correlationId
