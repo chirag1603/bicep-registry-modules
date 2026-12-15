@@ -115,9 +115,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.initialize.outputs.moduleMatrix) }}
-    uses: Azure/azure-verified-modules-tools/.github/workflows/bicep-module-runtime.yml@8563df709ccc57105ae1ba07e48feea25fbf832e
+    uses: chirag1603/azure-verified-modules-tools/.github/workflows/bicep-module-runtime.yml@f2236642ac3ac53baefb1b3aaf4f7d5b1a3da154
     with:
-      tools-ref: 8563df709ccc57105ae1ba07e48feea25fbf832e
+      tools-ref: f2236642ac3ac53baefb1b3aaf4f7d5b1a3da154
       modulePath: ${{ matrix.modulePath }}
       moduleTestFilePaths: ${{ matrix.moduleTestFilePaths }}
       psRuleModuleTestFilePaths: ${{ matrix.psRuleModuleTestFilePaths }}

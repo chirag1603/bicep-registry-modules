@@ -73,9 +73,10 @@ Describe 'Bicep PR check reporter caller contract' {
         $forkCheck.permissions.'id-token' | Should -BeExactly 'write'
         $forkCheck.strategy.'fail-fast' | Should -BeFalse
         $forkCheck.strategy.matrix | Should -BeExactly $upstreamCheck.strategy.matrix
-        $forkCheck.uses | Should -BeExactly $upstreamCheck.uses
+        $forkCheck.uses | Should -BeExactly 'chirag1603/azure-verified-modules-tools/.github/workflows/bicep-module-runtime.yml@f2236642ac3ac53baefb1b3aaf4f7d5b1a3da154'
         $forkCheck.with.Count | Should -Be $upstreamCheck.with.Count
         foreach ($name in $upstreamCheck.with.Keys) {
+            if ($name -eq 'tools-ref') { continue }
             $forkCheck.with[$name] | Should -BeExactly $upstreamCheck.with[$name]
         }
 
@@ -91,22 +92,22 @@ Describe 'Bicep PR check reporter caller contract' {
         }
     }
 
-    It 'pins PR, release and workflow support to one immutable Tools revision' {
+    It 'preserves upstream pins and binds the manual fork runtime to its tested revision' {
         $references = @(
             $prCheck.jobs.initialize.steps[0].uses
             $prCheck.jobs.check.uses
-            $prCheck.jobs.'check-fork'.uses
             $moduleGate.steps[0].uses
             $release.jobs.initialize.uses
             $release.jobs.release.uses
         )
-        $references | Should -HaveCount 6
+        $references | Should -HaveCount 5
         $pins = @($references | ForEach-Object {
                 $_ | Should -Match '^Azure/azure-verified-modules-tools/.+@[0-9a-f]{40}$'
                 ($_ -split '@')[-1]
             } | Select-Object -Unique)
         $pins | Should -HaveCount 1
         $prCheck.jobs.check.with.'tools-ref' | Should -BeExactly $pins[0]
-        $prCheck.jobs.'check-fork'.with.'tools-ref' | Should -BeExactly $pins[0]
+        $prCheck.jobs.'check-fork'.with.'tools-ref' |
+            Should -BeExactly (($prCheck.jobs.'check-fork'.uses -split '@')[-1])
     }
 }

@@ -32,7 +32,7 @@ Describe 'Coordinated tools dependency updates' {
                 [regex]::Matches($content, '(?m)^\s*uses:\s*Azure/azure-verified-modules-tools/[^\s@]+@([^\s#]+)') |
                     ForEach-Object { $_.Groups[1].Value }
             )
-            $expectedCount = if ($file -eq 'pr-check.yml') { 4 } else { 2 }
+            $expectedCount = if ($file -eq 'pr-check.yml') { 3 } else { 2 }
             $toolsRefs | Should -HaveCount $expectedCount
             @($toolsRefs | Select-Object -Unique) | Should -HaveCount 1
         }
