@@ -2,7 +2,7 @@ targetScope = 'subscription'
 
 extension microsoftGraphV1
 
-import { preparedHciEnvironmentType } from '../../../../../../../utilities/e2e-template-assets/module-specific/azure-stack-hci/consumer.types.bicep'
+import { preparedAksEnvironmentType } from '../../../../../../../utilities/e2e-template-assets/module-specific/azure-stack-hci/consumer.types.bicep'
 
 metadata name = 'WAF-aligned'
 metadata description = 'This instance deploys the module in alignment with the best-practices of the Azure Well-Architected Framework.'
@@ -21,7 +21,7 @@ param namePrefix string = '#_namePrefix_#'
 param builtInServicePrincipalObjectId string?
 
 @description('Optional. Validated persistent dependencies supplied by reserved Azure Local CI. Omit for a cold build.')
-param preparedHciEnvironment preparedHciEnvironmentType?
+param preparedHciEnvironment preparedAksEnvironmentType?
 
 @description('Required. The password of the LCM deployment user and local administrator accounts.')
 @secure()
@@ -47,7 +47,10 @@ param arbDeploymentServicePrincipalSecret string = ''
 #disable-next-line secure-parameter-default
 param hciHostImageReferenceId string = ''
 
-var enforcedLocation = loadJsonContent('../../../../../../../utilities/e2e-template-assets/module-specific/azure-stack-hci/environment.json', 'location')
+var enforcedLocation = loadJsonContent(
+  '../../../../../../../utilities/e2e-template-assets/module-specific/azure-stack-hci/environment.json',
+  'location'
+)
 
 resource hciResourceProvider 'Microsoft.Graph/servicePrincipals@v1.0' existing = if (builtInServicePrincipalObjectId == null && preparedHciEnvironment == null) {
   appId: '1412d89f-b8a8-4111-b4fd-e82905cbd85d'
@@ -92,7 +95,9 @@ module azlocal 'br/public:avm/res/azure-stack-hci/cluster:0.1.6' = if (preparedH
     localAdminPassword: arbLocalAdminAndDeploymentUserPass
     servicePrincipalId: arbDeploymentAppId
     servicePrincipalSecret: arbDeploymentServicePrincipalSecret
-    hciResourceProviderObjectId: builtInServicePrincipalObjectId != null ? builtInServicePrincipalObjectId! : hciResourceProvider!.id
+    hciResourceProviderObjectId: builtInServicePrincipalObjectId != null
+      ? builtInServicePrincipalObjectId!
+      : hciResourceProvider!.id
     deploymentSettings: {
       customLocationName: '${namePrefix}${serviceShort}-location'
       clusterNodeNames: nestedDependencies!.outputs.clusterNodeNames
@@ -191,7 +196,9 @@ module azLocalInit '../init.bicep' = if (preparedHciEnvironment == null) {
   name: '${deployment().name}-azLocalInit'
   scope: resourceGroup
   params: {
-    customLocationResourceId: preparedHciEnvironment != null ? preparedHciEnvironment.customLocationResourceId : customLocation!.id
+    customLocationResourceId: preparedHciEnvironment != null
+      ? preparedHciEnvironment.customLocationResourceId
+      : customLocation!.id
   }
 }
 
@@ -200,7 +207,9 @@ module logicalNetwork 'br/public:avm/res/azure-stack-hci/logical-network:0.1.1' 
   scope: resourceGroup
   params: {
     name: '${namePrefix}${serviceShort}logicalnetwork'
-    customLocationResourceId: preparedHciEnvironment != null ? preparedHciEnvironment.customLocationResourceId : customLocation!.id
+    customLocationResourceId: preparedHciEnvironment != null
+      ? preparedHciEnvironment.customLocationResourceId
+      : customLocation!.id
     vmSwitchName: preparedHciEnvironment != null ? preparedHciEnvironment.vSwitchName : azlocal!.outputs.vSwitchName
     ipAllocationMethod: 'Static'
     addressPrefix: preparedHciEnvironment != null ? '172.20.0.0/24' : '192.168.1.0/24'
@@ -235,8 +244,13 @@ module testDeployment '../../../main.bicep' = {
   ]
   params: {
     name: '${namePrefix}${serviceShort}001'
-    customLocationResourceId: preparedHciEnvironment != null ? preparedHciEnvironment.customLocationResourceId : customLocation!.id
+    customLocationResourceId: preparedHciEnvironment != null
+      ? preparedHciEnvironment.customLocationResourceId
+      : customLocation!.id
     keyVaultName: preparedHciEnvironment != null ? testKeyVault!.outputs.name : nestedDependencies!.outputs.keyVaultName
+    kubernetesVersion: preparedHciEnvironment != null
+      ? preparedHciEnvironment.kubernetesVersion
+      : azLocalInit!.outputs.kubernetesVersion
     cloudProviderProfile: {
       infraNetworkProfile: {
         vnetSubnetIds: [

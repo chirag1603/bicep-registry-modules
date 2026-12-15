@@ -181,6 +181,7 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             $SubscriptionId | Should -Be $script:current.Subscription.Id
         }
         Mock Start-Sleep {}
+        Mock Get-HciKubernetesVersionReadiness { @{ Version = '1.32.6'; CatalogState = 'Succeeded' } }
         Mock Get-AzResourceGroupDeployment { @() }
         Mock New-AzSubscriptionDeployment { throw 'Unexpected image deployment in offline test.' }
         $script:receiptBlob = $null
@@ -2463,6 +2464,120 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
         $script:deleted.Count | Should -Be 0
     }
 
+    It 'Uses common readiness for <modulePath> without a catalog check and still blocks unprepared AKS' -ForEach @(
+        @{ modulePath = 'avm/res/azure-stack-hci/logical-network' }
+        @{ modulePath = 'avm/res/azure-stack-hci/future-resource' }
+    ) {
+        Add-Registry -State Idle -FoundationState Ready
+        Add-ReadyImage
+        Add-ReadyFoundation
+        $script:resources[$context.GroupIds.control].tags['avm-kubernetes-version'] = ''
+        Mock Get-HciKubernetesVersionReadiness { throw 'Failed catalog must not be accessed by common consumers.' }
+        $capabilities = Get-HciModuleReadinessCapabilities -ModulePath $modulePath
+
+        $result = Get-HciEnvironmentReadiness -Context $context -Capabilities $capabilities
+
+        $result.Foundation.customLocationResourceId | Should -Not -BeNullOrEmpty
+        $result.Foundation.ContainsKey('kubernetesVersion') | Should -BeFalse
+        $aksCapabilities = Get-HciModuleReadinessCapabilities -ModulePath 'avm/res/hybrid-container-service/provisioned-cluster-instance'
+        { Enter-HciEnvironmentTest -Context $context -Capabilities $aksCapabilities } |
+            Should -Throw '*Kubernetes node-image readiness was not established*'
+        Should -Invoke Get-HciKubernetesVersionReadiness -Times 0 -Exactly
+        Should -Invoke Update-AzTag -Times 0 -Exactly
+    }
+
+    It 'Does not acquire an AKS fixture whose pinned version is no longer ready' {
+        Add-Registry -State Idle -FoundationState Ready
+        Add-ReadyImage
+        Add-ReadyFoundation
+        $script:resources[$context.GroupIds.control].tags['avm-kubernetes-mode'] = 'UseExistingReadyVersion'
+        Mock Get-HciKubernetesVersionReadiness { throw 'Pinned version is no longer ready.' }
+
+        { Enter-HciEnvironmentTest -Context $context -Capabilities @('Image', 'Foundation', 'KubernetesVersion') } |
+            Should -Throw '*Pinned version is no longer ready*'
+
+        Should -Invoke Get-HciKubernetesVersionReadiness -Times 1 -Exactly -ParameterFilter {
+            $KubernetesVersion -eq [version] '1.32.6' -and $CatalogMode -ceq 'UseExistingReadyVersion'
+        }
+        Should -Invoke Update-AzTag -Times 0 -Exactly
+    }
+
+    It 'Completes owned preparation in <mode> without refreshing the catalog' -ForEach @(
+        @{ mode = 'UseExistingReadyVersion'; expectedVersion = '1.32.6'; checks = 1 }
+        @{ mode = 'NotRequired'; expectedVersion = ''; checks = 0 }
+    ) {
+        Add-Registry -FoundationState Provisioned
+        Add-ReadyImage
+        Add-ReadyFoundation
+
+        $result = Complete-HciEnvironmentReadiness -Context $context -CatalogMode $mode
+
+        $tags = $script:resources[$context.GroupIds.control].tags
+        $tags['avm-foundation-state'] | Should -Be 'Ready'
+        $tags['avm-kubernetes-mode'] | Should -Be $mode
+        $tags['avm-kubernetes-version'] | Should -Be $expectedVersion
+        $tags['avm-state'] | Should -Be 'Preparing'
+        $tags['avm-active-owner'] | Should -Be $context.Owner
+        $result.CatalogMode | Should -Be $mode
+        Should -Invoke Get-HciKubernetesVersionReadiness -Times $checks -Exactly
+        Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly -ParameterFilter { $Method -ne 'GET' }
+    }
+
+    It 'Retains preparation ownership and state when existing-version validation fails' {
+        Add-Registry -FoundationState Provisioned
+        Add-ReadyImage
+        Add-ReadyFoundation
+        Mock Get-HciKubernetesVersionReadiness { throw 'Catalog has no ready version.' }
+
+        { Complete-HciEnvironmentReadiness -Context $context -CatalogMode UseExistingReadyVersion } |
+            Should -Throw '*no ready version*'
+
+        $script:resources[$context.GroupIds.control].tags['avm-foundation-state'] | Should -Be 'Provisioned'
+        Should -Invoke Update-AzTag -Times 0 -Exactly
+    }
+
+    It 'Rejects reuse by a different preparation owner' {
+        Add-Registry -FoundationState Provisioned
+        $script:resources[$context.GroupIds.control].tags['avm-active-owner'] = 'b' * 64
+
+        { Complete-HciEnvironmentReadiness -Context $context -CatalogMode UseExistingReadyVersion } | Should -Throw
+
+        Should -Invoke Get-HciKubernetesVersionReadiness -Times 0 -Exactly
+        Should -Invoke Update-AzTag -Times 0 -Exactly
+    }
+
+    It 'Rejects resumed readiness with a mismatched lease <field>' -ForEach @(
+        @{ field = 'HCI_LEASE_STATE'; value = 'available' }
+        @{ field = 'HCI_LEASE_OWNER_HASH'; value = 'b' * 64 }
+        @{ field = 'HCI_LEASE_GENERATION'; value = 'b' * 32 }
+    ) {
+        $context.Owner = Get-HciEnvironmentKey -Value 'offline|avm/res/azure-stack-hci/logical-network|maintenance'
+        Add-Registry -FoundationState Provisioned
+        $saved = @{}
+        foreach ($name in @('HCI_LEASE_STATE', 'HCI_LEASE_OWNER_HASH', 'HCI_LEASE_GENERATION')) {
+            $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        }
+        try {
+            $env:HCI_LEASE_STATE = 'leased'
+            $env:HCI_LEASE_OWNER_HASH = $context.Owner
+            $env:HCI_LEASE_GENERATION = 'a' * 32
+            [Environment]::SetEnvironmentVariable($field, $value)
+            $key = Get-HciEnvironmentKey -Value $context.SubscriptionId
+            $pool = ConvertTo-Json -InputObject @(@{ id = $context.SubscriptionId; name = 'reserved'; tag = 'Azure Local' }) -Compress
+
+            { Invoke-HciPreparationStep -Stage Ready -RepoRootPath $RepoRootPath `
+                    -ModulePath 'avm/res/azure-stack-hci/logical-network' `
+                    -TestCase @{ path = 'maintenance'; subscriptionIndex = 0; subscriptionKey = $key; environmentConcurrencyGroup = "avm-hci-$key" } `
+                    -TestSubscriptionIds $pool -TenantId $context.TenantId -RunIdentity 'offline' `
+                    -SourceCommit ('b' * 40) -CatalogMode UseExistingReadyVersion -ResumePreparation -Maintenance:$true } |
+                Should -Throw '*unchanged preparation owner, generation, and held lifecycle lease*'
+
+            Should -Invoke Update-AzTag -Times 0 -Exactly
+        } finally {
+            foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        }
+    }
+
     It 'Writes a runner-local nonsecret projection from read-only readiness validation' {
         Add-Registry -State Idle -FoundationState Ready
         Add-ReadyImage
@@ -2582,7 +2697,7 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
         @{ state = 'InUse' }
     ) {
         Add-Registry -State $state -FoundationState Ready
-        { Get-HciEnvironmentReadiness -Context $context -RefreshKubernetes } |
+        { Complete-HciEnvironmentReadiness -Context $context } |
             Should -Throw '*setup ownership*'
         Should -Invoke Update-AzTag -Times 0 -Exactly
         Should -Invoke Invoke-AzRestMethod -Times 0 -Exactly -ParameterFilter { $Method -ne 'GET' }
@@ -3035,7 +3150,8 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             $savedContext = Get-Content $contextFile -Raw | ConvertFrom-Json -AsHashtable
             $prepared = $data.ParameterOverrides.preparedHciEnvironment | ConvertFrom-Json
             $prepared.customLocationResourceId | Should -Be "$($context.GroupIds.foundation)/providers/Microsoft.ExtendedLocation/customLocations/$($context.Config.customLocationName)"
-            $prepared.kubernetesVersion | Should -Be '1.32.6'
+            $prepared.PSObject.Properties.Name | Should -Not -Contain 'kubernetesVersion'
+            Should -Invoke Get-HciKubernetesVersionReadiness -Times 0 -Exactly
             $data.ParameterOverrides.hciHostImageReferenceId | Should -Be $context.ImageVersionResourceId
             $data.ParameterOverrides.resourceGroupName | Should -Be "dep-avm-hci-$($savedContext.Owner.Substring(0, 20))"
             $savedContext.TestResourceGroupId | Should -Be "/subscriptions/$($context.SubscriptionId)/resourceGroups/$($data.ParameterOverrides.resourceGroupName)"
@@ -3066,6 +3182,22 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             $data.ParameterOverrides.ContainsKey('preparedHciEnvironment') | Should -BeFalse
             $data.ParameterOverrides.hciHostImageReferenceId | Should -Be $context.ImageVersionResourceId
             Should -Invoke Start-HciEnvironmentFoundation -Times 0 -Exactly
+        }
+
+        It 'Injects the pinned version only for an AKS consumer and rechecks before acquisition' {
+            $consumerInput.ModulePath = 'avm/res/hybrid-container-service/provisioned-cluster-instance'
+            Add-Registry -State Idle -FoundationState Ready
+            Add-ReadyImage
+            Add-ReadyFoundation
+            $script:resources[$context.GroupIds.control].tags['avm-kubernetes-mode'] = 'UseExistingReadyVersion'
+
+            Initialize-HciTestConsumer @consumerInput
+
+            $data = Get-ModuleDeploymentData -FilePath (Join-Path $runnerTemp 'avm-module-deployment-data.json')
+            ($data.ParameterOverrides.preparedHciEnvironment | ConvertFrom-Json).kubernetesVersion | Should -Be '1.32.6'
+            Should -Invoke Get-HciKubernetesVersionReadiness -Times 2 -Exactly -ParameterFilter {
+                $KubernetesVersion -eq [version] '1.32.6' -and $CatalogMode -ceq 'UseExistingReadyVersion'
+            }
         }
 
         It 'Fails a <state> environment without provisioning or acquiring ownership' -ForEach @(
@@ -3529,7 +3661,7 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
         It 'Removes the grants after readiness and before releasing setup ownership' {
             Add-Registry -FoundationState Ready
             $script:order = [System.Collections.Generic.List[string]]::new()
-            Mock Get-HciEnvironmentReadiness { $script:order.Add('readiness'); @{ OwnedResourceIds = @() } }
+            Mock Complete-HciEnvironmentReadiness { $script:order.Add('readiness'); @{ OwnedResourceIds = @() } }
             Mock Remove-HciClusterDeploymentAccess { $script:order.Add('remove') }
             Mock Exit-HciEnvironment { $script:order.Add('release') }
             $key = Get-HciEnvironmentKey -Value $context.SubscriptionId
@@ -3544,12 +3676,8 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
 
         It 'Replays committed Ready after a failed lease release without refreshing Kubernetes' {
             Add-Registry -State Idle -FoundationState Ready
-            $script:refreshKubernetes = $null
-            Mock Get-HciEnvironmentReadiness {
-                param([switch] $RefreshKubernetes)
-                $script:refreshKubernetes = [bool] $RefreshKubernetes
-                @{ OwnedResourceIds = @(); Foundation = @{} }
-            }
+            Mock Get-HciEnvironmentReadiness { @{ OwnedResourceIds = @(); Foundation = @{} } }
+            Mock Complete-HciEnvironmentReadiness { throw 'Committed Idle replay must not prepare again.' }
             Mock Remove-HciClusterDeploymentAccess { throw 'Committed Idle replay must not remove grants again.' }
             Mock Exit-HciEnvironment { throw 'Committed Idle replay must not release setup ownership twice.' }
             $key = Get-HciEnvironmentKey -Value $context.SubscriptionId
@@ -3561,7 +3689,7 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
                 -TestSubscriptionIds $pool -TenantId $context.TenantId -RunIdentity 'offline' `
                 -SourceCommit ('b' * 40) -Maintenance:$true
 
-            $script:refreshKubernetes | Should -BeFalse
+            Should -Invoke Complete-HciEnvironmentReadiness -Times 0 -Exactly
             $result.State | Should -Be 'Idle'
             Should -Invoke Remove-HciClusterDeploymentAccess -Times 0 -Exactly
             Should -Invoke Exit-HciEnvironment -Times 0 -Exactly

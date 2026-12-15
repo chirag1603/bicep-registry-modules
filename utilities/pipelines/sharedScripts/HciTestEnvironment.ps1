@@ -1065,23 +1065,66 @@ function Wait-HciEnvironmentFoundation {
     Set-HciEnvironmentState -Context $Context -Values @{ 'avm-foundation-state' = 'Provisioned' }
 }
 
+function Get-HciModuleReadinessCapabilities {
+    [CmdletBinding()]
+    param ([Parameter(Mandatory)] [string] $ModulePath)
+
+    $requirements = @{
+        'avm/res/azure-stack-hci/cluster' = @('Image')
+        'avm/res/hybrid-container-service/provisioned-cluster-instance' = @('Image', 'Foundation', 'KubernetesVersion')
+    }
+    if ($requirements.ContainsKey($ModulePath)) {
+        return $requirements[$ModulePath]
+    }
+    return @('Image', 'Foundation')
+}
+
+function Get-HciKubernetesVersionReadiness {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)] [hashtable] $Context,
+        [Parameter(Mandatory)] [string] $CustomLocationResourceId,
+        [version] $KubernetesVersion = '0.0.0',
+        [ValidateSet('Refresh', 'UseExistingReadyVersion')] [string] $CatalogMode = 'Refresh'
+    )
+
+    . (Join-Path $Context.AssetRoot 'Initialize-KubernetesVersionReadiness.ps1') `
+        -CustomLocationResourceId $CustomLocationResourceId -KubernetesVersion $KubernetesVersion -InspectOnly -RequireStableVersion
+    if ($CatalogMode -ceq 'Refresh' -and $DeploymentScriptOutputs.catalogState -cne 'Succeeded') {
+        throw 'Kubernetes catalog refresh has not succeeded; existing-version reuse must be explicitly selected during preparation.'
+    }
+    if ($DeploymentScriptOutputs.reportedReady -cne $true) {
+        throw "Kubernetes version [$($DeploymentScriptOutputs.reportedVersion)] is not ready for Linux/CBLMariner."
+    }
+    if ($DeploymentScriptOutputs.catalogState -ceq 'Failed') {
+        Write-Warning 'Using a reported-ready Linux/CBLMariner version from a Failed catalog under the explicit reuse policy; the catalog failure is not repaired.'
+    }
+    return @{
+        Version = $DeploymentScriptOutputs.reportedVersion
+        CatalogState = $DeploymentScriptOutputs.catalogState
+    }
+}
+
 function Get-HciEnvironmentReadiness {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)] [hashtable] $Context,
         [bool] $ImageOnly = $false,
-        [switch] $RefreshKubernetes,
-        [switch] $SkipKubernetes
+        [switch] $SkipKubernetes,
+        [ValidateSet('Image', 'Foundation', 'KubernetesVersion')]
+        [string[]] $Capabilities = @('Image', 'Foundation', 'KubernetesVersion')
     )
 
+    if ($PSBoundParameters.ContainsKey('Capabilities') -and ($ImageOnly -or $SkipKubernetes)) {
+        throw 'Explicit readiness capabilities cannot be combined with legacy image-only or diagnostic switches.'
+    }
+    if ($ImageOnly) { $Capabilities = @('Image') }
+    elseif ($SkipKubernetes) { $Capabilities = @('Image', 'Foundation') }
+    if ('Image' -cnotin $Capabilities -or
+        ('KubernetesVersion' -cin $Capabilities -and 'Foundation' -cnotin $Capabilities)) {
+        throw 'Readiness capabilities require Image, and KubernetesVersion also requires Foundation.'
+    }
     $registry = Get-HciEnvironmentRegistry -Context $Context
-    if ($RefreshKubernetes -and
-        ($registry.tags['avm-state'] -cne 'Preparing' -or $registry.tags['avm-active-owner'] -cne $Context.Owner)) {
-        throw 'Kubernetes readiness refresh requires active setup ownership.'
-    }
-    if ($SkipKubernetes -and $RefreshKubernetes) {
-        throw 'Kubernetes preflight skip and refresh cannot be combined.'
-    }
     if ($registry.tags['avm-state'] -cne 'Idle' -or $registry.tags['avm-active-owner']) {
         $registry = Get-HciEnvironmentRegistry -Context $Context -RequireOwner
     }
@@ -1094,8 +1137,9 @@ function Get-HciEnvironmentReadiness {
         OwnedResourceIds       = @($Context.GroupIds.control) + $Context.OwnedGroupIds
         Foundation             = $null
         ExtensionVersions      = @()
+        CatalogMode            = $registry.tags['avm-kubernetes-mode'] ?? 'Refresh'
     }
-    if ($ImageOnly) { return $result }
+    if ('Foundation' -cnotin $Capabilities) { return $result }
     if ($registry.tags['avm-foundation-state'] -cnotin @('Provisioned', 'Ready')) {
         throw 'The foundation is not provisioned; test consumers are blocked.'
     }
@@ -1155,22 +1199,51 @@ function Get-HciEnvironmentReadiness {
         @($network.properties.subnets | Where-Object { $_.properties.addressPrefix -ceq '172.20.0.0/24' -and $_.properties.ipAllocationMethod -ceq 'Static' }).Count -ne 1) {
         throw 'The shared Azure Local readiness network does not match the prepared topology.'
     }
-    if ($SkipKubernetes) {
-        $result.Foundation = $foundation
-        return $result
-    }
-    if ($RefreshKubernetes) {
-        . (Join-Path $Context.AssetRoot 'Initialize-KubernetesVersionReadiness.ps1') -CustomLocationResourceId $expected.customLocationResourceId
-        Set-HciEnvironmentState -Context $Context -Values @{
-            'avm-foundation-state'   = 'Ready'
-            'avm-kubernetes-version' = $DeploymentScriptOutputs.kubernetesVersion
-        }
-        $foundation.kubernetesVersion = $DeploymentScriptOutputs.kubernetesVersion
-    } else {
-        $foundation.kubernetesVersion = $registry.tags['avm-kubernetes-version']
-        if ($foundation.kubernetesVersion -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Kubernetes node-image readiness was not established.' }
+    if ('KubernetesVersion' -cin $Capabilities) {
+        $version = [string] $registry.tags['avm-kubernetes-version']
+        if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Kubernetes node-image readiness was not established.' }
+        $mode = $registry.tags['avm-kubernetes-mode'] ?? 'Refresh'
+        $catalog = Get-HciKubernetesVersionReadiness -Context $Context `
+            -CustomLocationResourceId $expected.customLocationResourceId -KubernetesVersion $version -CatalogMode $mode
+        $foundation.kubernetesVersion = $catalog.Version
     }
     $result.Foundation = $foundation
+    return $result
+}
+
+function Complete-HciEnvironmentReadiness {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)] [hashtable] $Context,
+        [ValidateSet('Refresh', 'UseExistingReadyVersion', 'NotRequired')] [string] $CatalogMode = 'Refresh'
+    )
+
+    $registry = Get-HciEnvironmentRegistry -Context $Context
+    if ($registry.tags['avm-state'] -cne 'Preparing') {
+        throw 'Completing readiness requires active setup ownership.'
+    }
+    $null = Get-HciEnvironmentRegistry -Context $Context -RequireOwner
+    $result = Get-HciEnvironmentReadiness -Context $Context -Capabilities @('Image', 'Foundation')
+    $version = ''
+    if ($CatalogMode -ceq 'Refresh') {
+        . (Join-Path $Context.AssetRoot 'Initialize-KubernetesVersionReadiness.ps1') `
+            -CustomLocationResourceId $result.Foundation.customLocationResourceId
+        $version = $DeploymentScriptOutputs.kubernetesVersion
+    } elseif ($CatalogMode -ceq 'UseExistingReadyVersion') {
+        $catalog = Get-HciKubernetesVersionReadiness -Context $Context `
+            -CustomLocationResourceId $result.Foundation.customLocationResourceId -CatalogMode $CatalogMode
+        $version = $catalog.Version
+    }
+    if ($CatalogMode -cne 'NotRequired' -and $version -cnotmatch '^\d+\.\d+\.\d+$') {
+        throw 'Preparation did not establish an exact ready Kubernetes version.'
+    }
+    Set-HciEnvironmentState -Context $Context -Values @{
+        'avm-foundation-state' = 'Ready'
+        'avm-kubernetes-mode' = $CatalogMode
+        'avm-kubernetes-version' = $version
+    }
+    if ($version) { $result.Foundation.kubernetesVersion = $version }
+    $result.CatalogMode = $CatalogMode
     return $result
 }
 
@@ -2019,10 +2092,13 @@ function Enter-HciEnvironmentTest {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)] [hashtable] $Context,
-        [bool] $ImageOnly = $false
+        [bool] $ImageOnly = $false,
+        [ValidateSet('Image', 'Foundation', 'KubernetesVersion')]
+        [string[]] $Capabilities = @('Image', 'Foundation', 'KubernetesVersion')
     )
 
     try {
+        if ($ImageOnly) { $Capabilities = @('Image') }
         $registry = Get-HciEnvironmentRegistry -Context $Context -AllowNotFound
         if ($null -eq $registry) { throw 'The reserved environment has not been set up.' }
         $isSameOwnerRetry = $registry.tags['avm-state'] -ceq 'InUse' -and
@@ -2032,10 +2108,10 @@ function Enter-HciEnvironmentTest {
             throw 'The reserved environment is not idle; unfinished setup, tests or cleanup must be resolved first.'
         }
         if ($registry.tags['avm-image-state'] -cne 'Ready' -or
-            (-not $ImageOnly -and $registry.tags['avm-foundation-state'] -cne 'Ready')) {
+            ('Foundation' -cin $Capabilities -and $registry.tags['avm-foundation-state'] -cne 'Ready')) {
             throw 'The required shared image or foundation is not ready.'
         }
-        $result = Get-HciEnvironmentReadiness -Context $Context -ImageOnly:$ImageOnly
+        $result = Get-HciEnvironmentReadiness -Context $Context -Capabilities $Capabilities
         Set-HciEnvironmentState -Context $Context -Acquire -Values @{
             'avm-state'        = 'InUse'
             'avm-active-owner' = $Context.Owner

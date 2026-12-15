@@ -69,7 +69,8 @@ function Initialize-HciTestConsumer {
         $template = Get-Content -LiteralPath $templatePath -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable
     }
     $definitions = $template.parameters ?? @{}
-    $imageOnly = $ModulePath -ceq 'avm/res/azure-stack-hci/cluster'
+    $capabilities = @(Get-HciModuleReadinessCapabilities -ModulePath $ModulePath)
+    $imageOnly = 'Foundation' -cnotin $capabilities
     if (-not $definitions.ContainsKey('resourceGroupName') -or
         ($imageOnly -and -not $definitions.ContainsKey('hciHostImageReferenceId')) -or
         (-not $imageOnly -and -not $definitions.ContainsKey('preparedHciEnvironment'))) {
@@ -92,7 +93,7 @@ function Initialize-HciTestConsumer {
     }
     $context.TestResourceGroupId = "/subscriptions/$($context.SubscriptionId)/resourceGroups/$testGroupName"
     try {
-        $result = Get-HciEnvironmentReadiness -Context $context -ImageOnly:$imageOnly
+        $result = Get-HciEnvironmentReadiness -Context $context -Capabilities $capabilities
     } catch [System.Management.Automation.RuntimeException] {
         throw [System.InvalidOperationException]::new(
             "The shared Azure Local environment cannot be used. Run the dedicated setup workflow [platform.hci.prepare.yml] after resolving this state: $($_.Exception.Message)",
@@ -107,11 +108,14 @@ function Initialize-HciTestConsumer {
         $overrides.hciHostImageReferenceId = $result.ImageVersionResourceId
     }
     if (-not $imageOnly) {
-        $overrides.preparedHciEnvironment = @{
+        $prepared = @{
             customLocationResourceId = $result.Foundation.customLocationResourceId
             vSwitchName = $result.Foundation.vSwitchName
-            kubernetesVersion = $result.Foundation.kubernetesVersion
-        } | ConvertTo-Json -Compress
+        }
+        if ('KubernetesVersion' -cin $capabilities) {
+            $prepared.kubernetesVersion = $result.Foundation.kubernetesVersion
+        }
+        $overrides.preparedHciEnvironment = $prepared | ConvertTo-Json -Compress
     }
     @{
         parameterOverrides = $overrides
@@ -124,7 +128,7 @@ function Initialize-HciTestConsumer {
         -TemplateParameters $definitions -TemplateDefinitions ($template.definitions ?? @{})
     $context.EnvironmentAcquireAttempted = $true
     Write-HciConsumerContext -Path $contextFile -Context $context
-    $null = Enter-HciEnvironmentTest -Context $context -ImageOnly:$imageOnly
+    $null = Enter-HciEnvironmentTest -Context $context -Capabilities $capabilities
 }
 
 function Complete-HciTestConsumer {

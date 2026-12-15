@@ -17,6 +17,8 @@
         [string] $ExpectedCatalogReceiptETag,
         [string] $RecoveryRunIdentity,
         [bool] $CatalogOnly = $false,
+        [ValidateSet('Refresh', 'UseExistingReadyVersion', 'NotRequired')] [string] $CatalogMode = 'Refresh',
+        [switch] $ResumePreparation,
         [bool] $Recreate = $false,
         [bool] $AllowOwnerRecovery = $false,
         [bool] $Maintenance = $false
@@ -27,6 +29,9 @@
     }
     if ($CatalogOnly -and $Stage -cne 'DiagnoseNode') {
         throw 'Catalog-only inspection is allowed only with explicit node diagnostics.'
+    }
+    if ($ResumePreparation -and $Stage -cne 'Ready') {
+        throw 'Preparation completion can resume only the Ready stage.'
     }
 
     . (Join-Path $PSScriptRoot 'HciTestEnvironment.ps1')
@@ -199,12 +204,20 @@
         }
         'Ready' {
             $registry = Get-HciEnvironmentRegistry -Context $context
+            if ($ResumePreparation -and
+                ($env:HCI_LEASE_STATE -cne 'leased' -or
+                 $env:HCI_LEASE_OWNER_HASH -cne $context.Owner -or
+                 $env:HCI_LEASE_GENERATION -cne $registry.tags['avm-generation'])) {
+                throw 'Resuming readiness requires the unchanged preparation owner, generation, and held lifecycle lease.'
+            }
             if ($registry.tags['avm-state'] -ceq 'Idle' -and
                 [string]::IsNullOrEmpty([string] $registry.tags['avm-active-owner']) -and
                 $registry.tags['avm-foundation-state'] -ceq 'Ready') {
-                $result = Get-HciEnvironmentReadiness -Context $context
+                $capabilities = @('Image', 'Foundation')
+                if ($registry.tags['avm-kubernetes-version']) { $capabilities += 'KubernetesVersion' }
+                $result = Get-HciEnvironmentReadiness -Context $context -Capabilities $capabilities
             } else {
-                $result = Get-HciEnvironmentReadiness -Context $context -RefreshKubernetes
+                $result = Complete-HciEnvironmentReadiness -Context $context -CatalogMode $CatalogMode
                 Remove-HciClusterDeploymentAccess -Context $context
                 Exit-HciEnvironment -Context $context -Maintenance:$true
             }

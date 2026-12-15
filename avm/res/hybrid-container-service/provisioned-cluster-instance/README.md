@@ -67,6 +67,7 @@ module provisionedClusterInstance 'br/public:avm/res/hybrid-container-service/pr
     name: 'hcpcimin001'
     // Non-required parameters
     keyVaultName: '<keyVaultName>'
+    kubernetesVersion: '<kubernetesVersion>'
   }
 }
 ```
@@ -102,6 +103,9 @@ module provisionedClusterInstance 'br/public:avm/res/hybrid-container-service/pr
     // Non-required parameters
     "keyVaultName": {
       "value": "<keyVaultName>"
+    },
+    "kubernetesVersion": {
+      "value": "<kubernetesVersion>"
     }
   }
 }
@@ -129,6 +133,7 @@ param customLocationResourceId = '<customLocationResourceId>'
 param name = 'hcpcimin001'
 // Non-required parameters
 param keyVaultName = '<keyVaultName>'
+param kubernetesVersion = '<kubernetesVersion>'
 ```
 
 </details>
@@ -458,6 +463,7 @@ module provisionedClusterInstance 'br/public:avm/res/hybrid-container-service/pr
       vmSize: 'Standard_A4_v2'
     }
     keyVaultName: '<keyVaultName>'
+    kubernetesVersion: '<kubernetesVersion>'
   }
 }
 ```
@@ -526,6 +532,9 @@ module provisionedClusterInstance 'br/public:avm/res/hybrid-container-service/pr
     },
     "keyVaultName": {
       "value": "<keyVaultName>"
+    },
+    "kubernetesVersion": {
+      "value": "<kubernetesVersion>"
     }
   }
 }
@@ -580,6 +589,7 @@ param controlPlane = {
   vmSize: 'Standard_A4_v2'
 }
 param keyVaultName = '<keyVaultName>'
+param kubernetesVersion = '<kubernetesVersion>'
 ```
 
 </details>

@@ -89,7 +89,7 @@ Describe 'Isolated fork catalog deployment probe' {
         $result.CatalogStateAtSubmission | Should -Be 'Failed'
         $result.NormalReadinessUnchanged | Should -BeTrue
         Should -Invoke Get-HciEnvironmentRegistry -Times 1 -ParameterFilter { $RequireOwner }
-        Should -Invoke Get-HciEnvironmentReadiness -Times 1 -ParameterFilter { $SkipKubernetes -and -not $RefreshKubernetes }
+        Should -Invoke Get-HciEnvironmentReadiness -Times 1 -ParameterFilter { $SkipKubernetes }
         Should -Invoke Invoke-WebRequest -Times 1 -ParameterFilter { $Method -eq 'GET' }
         Should -Invoke Invoke-AzRestMethod -Times 1 -ParameterFilter {
             $Method -eq 'PUT' -and $Path -like '*/deployments/catalog-probe?*' -and

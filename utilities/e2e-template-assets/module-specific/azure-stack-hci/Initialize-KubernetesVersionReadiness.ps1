@@ -13,7 +13,8 @@ param (
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, [int]::MaxValue)]
     [int] $MaxRetryCount = 30,
-    [switch] $InspectOnly
+    [switch] $InspectOnly,
+    [switch] $RequireStableVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -116,7 +117,7 @@ function Get-KubernetesVersionReadiness {
         if ($minor.Contains('isPreview') -and $minor.isPreview -isnot [bool]) {
             throw "Kubernetes minor [$($minor.version)] has malformed preview metadata."
         }
-        if ($Version -eq [version] '0.0.0' -and $minor.isPreview -eq $true) {
+        if (($Version -eq [version] '0.0.0' -or $RequireStableVersion) -and $minor.isPreview -eq $true) {
             continue
         }
         if ($minor.patchVersions -isnot [System.Collections.IDictionary] -or $minor.patchVersions.Count -eq 0) {
