@@ -6,6 +6,8 @@ Describe 'Isolated fork catalog deployment probe' {
         . (Join-Path $RepoRootPath 'utilities' 'pipelines' 'sharedScripts' 'Invoke-HciCatalogDeploymentProbe.ps1')
         function Get-AzAccessToken { param ([switch] $AsSecureString) }
         function New-AzResourceGroup { param ($Name, $Location, $Tag) }
+        function Get-AzResource { param ($ResourceGroupName) }
+        function Get-AzResourceGroupDeployment { param ($ResourceGroupName) }
         function Get-AzResourceGroupDeploymentWhatIfResult { param ($ResourceGroupName, $TemplateObject, $TemplateParameterObject) }
         function Invoke-AzRestMethod { param ($Method, $Path, $Payload) }
         function bicep { $global:LASTEXITCODE = 0; '{"resources":[]}' }
@@ -49,7 +51,8 @@ Describe 'Isolated fork catalog deployment probe' {
         $script:deploymentState = 'Succeeded'
         $script:instanceState = 'Succeeded'
         $script:groupExists = $false
-        $script:preview = @{ Changes = @(@{ ResourceId = "$groupId/providers/Microsoft.Kubernetes/connectedClusters/test"; ChangeType = 'Create' }) }
+        $script:groupTags = @{ 'avm-owner' = 'chirag1603/bicep-registry-modules'; 'avm-purpose' = 'catalog-deployment-probe'; 'avm-generation' = $generation }
+        $script:preview = @{ Changes = @(@{ FullyQualifiedResourceId = "$groupId/providers/Microsoft.Kubernetes/connectedClusters/test"; ChangeType = 'Create' }) }
         $script:probeInput = @{ Context = $context; LeaseState = 'leased'; LeaseOwner = $owner; LeaseGeneration = $generation; MaxAttempts = 2; PollSeconds = 0 }
         Mock Get-HciEnvironmentRegistry { $script:registry }
         Mock Get-HciEnvironmentReadiness { @{ Foundation = @{ customLocationResourceId = $customLocation; logicalNetworkResourceId = '/offline-network' } } }
@@ -57,13 +60,15 @@ Describe 'Isolated fork catalog deployment probe' {
         Mock Invoke-WebRequest { @{ StatusCode = 200; Content = $script:catalog | ConvertTo-Json -Depth 20; Headers = @{} } }
         Mock Register-HciLogMask {}
         Mock New-AzResourceGroup {}
+        Mock Get-AzResource {}
+        Mock Get-AzResourceGroupDeployment {}
         Mock Get-AzResourceGroupDeploymentWhatIfResult { $script:preview }
         Mock Invoke-AzRestMethod {
             @{ StatusCode = 201; Content = @{ id = $deploymentId; properties = @{ correlationId = '22222222-2222-2222-2222-222222222222' } } | ConvertTo-Json }
         }
         Mock Get-HciArmResource {
             if ($ResourceId -eq $groupId) {
-                if ($script:groupExists) { return @{ id = $groupId } }
+                if ($script:groupExists) { return @{ id = $groupId; location = 'australiaeast'; tags = $script:groupTags } }
                 return $null
             }
             if ($ResourceId -eq $deploymentId) {
@@ -118,14 +123,42 @@ Describe 'Isolated fork catalog deployment probe' {
         Should -Invoke New-AzResourceGroup -Times 0
     }
 
-    It 'Refuses to resubmit an existing probe' {
+    It 'Reuses only the empty owned group left by a failed preview' {
         $script:groupExists = $true
-        { Invoke-HciCatalogDeploymentProbe @probeInput } | Should -Throw '*already exists*'
+        $result = Invoke-HciCatalogDeploymentProbe @probeInput
+        $result.ProbeDeploymentState | Should -Be 'Succeeded'
+        Should -Invoke New-AzResourceGroup -Times 0
+        Should -Invoke Get-AzResource -Times 1
+        Should -Invoke Get-AzResourceGroupDeployment -Times 1
+    }
+
+    It 'Refuses to resubmit when an existing group has <existing>' -ForEach @(
+        @{ existing = 'resources' }
+        @{ existing = 'deployments' }
+    ) {
+        $script:groupExists = $true
+        if ($existing -eq 'resources') { Mock Get-AzResource { @{ ResourceType = 'Microsoft.Kubernetes/connectedClusters' } } }
+        else { Mock Get-AzResourceGroupDeployment { @{ ProvisioningState = 'Failed' } } }
+        { Invoke-HciCatalogDeploymentProbe @probeInput } | Should -Throw '*already contains*'
+        Should -Invoke Invoke-AzRestMethod -Times 0
+    }
+
+    It 'Rejects an empty existing group with different ownership' {
+        $script:groupExists = $true
+        $script:groupTags['avm-owner'] = 'another-owner'
+        { Invoke-HciCatalogDeploymentProbe @probeInput } | Should -Throw '*does not match*'
+        Should -Invoke Invoke-AzRestMethod -Times 0
+    }
+
+    It 'Stops if existing-group inventory cannot be read' {
+        $script:groupExists = $true
+        Mock Get-AzResource { throw 'Inventory access failed.' }
+        { Invoke-HciCatalogDeploymentProbe @probeInput } | Should -Throw '*Inventory access failed*'
         Should -Invoke Invoke-AzRestMethod -Times 0
     }
 
     It 'Rejects a preview outside the probe group' {
-        $script:preview.Changes[0].ResourceId = '/subscriptions/offline/resourceGroups/foundation/providers/Microsoft.Kubernetes/connectedClusters/test'
+        $script:preview.Changes[0].FullyQualifiedResourceId = '/subscriptions/offline/resourceGroups/foundation/providers/Microsoft.Kubernetes/connectedClusters/test'
         { Invoke-HciCatalogDeploymentProbe @probeInput } | Should -Throw '*isolated probe group*'
         Should -Invoke Invoke-AzRestMethod -Times 0
         Test-Path -LiteralPath (Split-Path $script:keyPath) | Should -BeFalse

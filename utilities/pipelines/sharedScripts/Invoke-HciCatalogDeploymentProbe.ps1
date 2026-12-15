@@ -33,8 +33,18 @@ function Invoke-HciCatalogDeploymentProbe {
 
     $groupName = "rg-avm-ci-aks-catalog-$($generation.Substring(0, 12))"
     $groupId = "/subscriptions/$($Context.SubscriptionId)/resourceGroups/$groupName"
-    if (Get-HciArmResource -ResourceId $groupId -ApiVersion '2022-09-01' -AllowNotFound) {
-        throw 'The probe resource group already exists. Inspect the existing deployment; do not resubmit it.'
+    $existingGroup = Get-HciArmResource -ResourceId $groupId -ApiVersion '2022-09-01' -AllowNotFound
+    if ($existingGroup) {
+        if ($existingGroup.location -cne $Context.Config.location -or
+            $existingGroup.tags['avm-owner'] -cne 'chirag1603/bicep-registry-modules' -or
+            $existingGroup.tags['avm-purpose'] -cne 'catalog-deployment-probe' -or
+            $existingGroup.tags['avm-generation'] -cne $generation) {
+            throw 'The existing probe group does not match the exact owner, purpose, location, and generation.'
+        }
+        if (@(Get-AzResource -ResourceGroupName $groupName -ErrorAction Stop).Count -gt 0 -or
+            @(Get-AzResourceGroupDeployment -ResourceGroupName $groupName -ErrorAction Stop).Count -gt 0) {
+            throw 'The probe group already contains resources or deployment records. Inspect the existing deployment; do not resubmit it.'
+        }
     }
     $templatePath = Join-Path $Context.RepoRootPath 'avm' 'res' 'hybrid-container-service' 'provisioned-cluster-instance' 'main.bicep'
     $compiled = bicep build $templatePath --stdout
@@ -64,18 +74,20 @@ function Invoke-HciCatalogDeploymentProbe {
         }
         Register-HciLogMask -Value @($Context.SubscriptionId, $groupId, $groupName, $parameters.name, $publicKey,
             $readiness.Foundation.customLocationResourceId, $readiness.Foundation.logicalNetworkResourceId)
-        $null = New-AzResourceGroup -Name $groupName -Location $Context.Config.location -Tag @{
-            'avm-owner' = 'chirag1603/bicep-registry-modules'
-            'avm-purpose' = 'catalog-deployment-probe'
-            'avm-generation' = $generation
-        } -ErrorAction Stop
+        if (-not $existingGroup) {
+            $null = New-AzResourceGroup -Name $groupName -Location $Context.Config.location -Tag @{
+                'avm-owner' = 'chirag1603/bicep-registry-modules'
+                'avm-purpose' = 'catalog-deployment-probe'
+                'avm-generation' = $generation
+            } -ErrorAction Stop
+        }
         $preview = Get-AzResourceGroupDeploymentWhatIfResult -ResourceGroupName $groupName `
             -TemplateObject $template -TemplateParameterObject $parameters -ErrorAction Stop
         if ($preview.Error -or @($preview.Changes).Count -eq 0) {
             throw 'The probe deployment preview failed or returned no changes.'
         }
         foreach ($change in $preview.Changes) {
-            if (-not ([string] $change.ResourceId).StartsWith("$groupId/", [StringComparison]::OrdinalIgnoreCase) -or
+            if (-not ([string] $change.FullyQualifiedResourceId).StartsWith("$groupId/", [StringComparison]::OrdinalIgnoreCase) -or
                 [string] $change.ChangeType -cnotin @('Create', 'NoChange', 'Ignore')) {
                 throw 'The probe preview would modify existing resources or leave the isolated probe group.'
             }
