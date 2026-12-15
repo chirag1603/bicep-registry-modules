@@ -3184,11 +3184,28 @@ Describe 'Reserved Azure Local environment ownership and readiness' {
             Should -Invoke Start-HciEnvironmentFoundation -Times 0 -Exactly
         }
 
-        It 'Accepts omitted optional CI inputs under the standard runtime strict mode' {
+        It 'Accepts omitted optional CI inputs under the standard runtime strict mode (<shape> type)' -ForEach @(
+            @{ shape = 'direct' }
+            @{ shape = 'referenced' }
+        ) {
             Add-Registry -State Idle -FoundationState Ready
             Add-ReadyImage
             Add-ReadyFoundation
 
+            if ($shape -eq 'referenced') {
+                $script:consumerDefinitions.preparedHciEnvironment = @{
+                    '$ref' = '#/definitions/preparedHciEnvironmentType'
+                    nullable = $true
+                    defaultValue = $null
+                }
+                Mock bicep {
+                    $global:LASTEXITCODE = 0
+                    @{
+                        parameters = $script:consumerDefinitions
+                        definitions = @{ preparedHciEnvironmentType = @{ type = 'object' } }
+                    } | ConvertTo-Json -Depth 10
+                }
+            }
             & {
                 Set-StrictMode -Version 3.0
                 Initialize-HciTestConsumer @consumerInput
