@@ -43,7 +43,7 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
                 'job_foundation_start', 'job_foundation_wait_1', 'job_foundation_wait_2',
                 'job_foundation_wait_3', 'job_ready', 'job_catalog_refresh', 'job_status',
                 'job_node_diagnostic', 'job_catalog_receipt', 'job_catalog_probe', 'job_recover_lease', 'job_teardown',
-                'job_complete_preparation'
+                'job_complete_preparation', 'job_recover_consumer'
             )) {
             $manual.jobs[$name].concurrency.group | Should -Be '${{ needs.job_select_subscription.outputs.environmentConcurrencyGroup }}'
             $manual.jobs[$name].concurrency.queue | Should -Be 'max'
@@ -56,15 +56,32 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
         $manual.on.workflow_dispatch.inputs.operation.default | Should -Be 'status'
         @($manual.on.workflow_dispatch.inputs.operation.options) | Should -Be @(
             'status', 'diagnose', 'diagnose-node', 'diagnose-catalog', 'probe-catalog-deployment', 'prepare', 'complete-preparation', 'teardown', 'recreate',
-            'refresh-catalog', 'recover-catalog-receipt', 'recover-lease'
+            'refresh-catalog', 'recover-catalog-receipt', 'recover-lease', 'recover-consumer'
         )
-        @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @('catalogMode', 'catalogOnly', 'operation', 'receiptETag', 'resumeRunId')
+        @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @(
+            'catalogMode', 'catalogOnly', 'consumerCommit', 'consumerGeneration', 'consumerJobId',
+            'consumerTestPath', 'operation', 'receiptETag', 'resumeRunId'
+        )
         $invoke = $prepareSteps | Where-Object name -EQ 'Advance the recorded lifecycle operation'
         $invoke.env.HCI_RECREATE | Should -Be '${{ inputs.operation == ''recreate'' && (env.HCI_STAGE == ''Bootstrap'' || env.HCI_STAGE == ''Begin'') }}'
         $invoke.with.inlineScript | Should -Match ([regex]::Escape('-Maintenance:$true'))
         $manual.on.workflow_dispatch.inputs.catalogOnly.default | Should -BeFalse
         $invoke.with.inlineScript | Should -Match "HCI_STAGE -cne 'DiagnoseNode'"
         $invoke.with.inlineScript | Should -Match 'Catalog node diagnostics are restricted'
+    }
+
+    It 'Restricts rejected-consumer recovery to the fork, serialized ownership and read-only GitHub evidence' {
+        $job = $manual.jobs.job_recover_consumer
+        $job.if | Should -Match "inputs.operation == 'recover-consumer'"
+        $job.if | Should -Match "github.repository == 'chirag1603/bicep-registry-modules'"
+        $job.if | Should -Match "github.ref == 'refs/heads/users/chirag1603/hci-readonly-preflight'"
+        $job.permissions.actions | Should -BeExactly 'read'
+        $recover = $job.steps | Where-Object name -EQ 'Verify and recover only the rejected consumer'
+        $recover.env.ORIGINAL_RUN_ID | Should -Be '${{ inputs.resumeRunId }}'
+        $recover.env.ORIGINAL_JOB_ID | Should -Be '${{ inputs.consumerJobId }}'
+        $recover.run | Should -Match 'Repair-HciRejectedConsumer'
+        $recover.run | Should -Not -Match 'Remove-Az|New-Az|RecoverLease|Recreate'
+        ($job.steps | Where-Object name -EQ 'Preserve recovery evidence').if | Should -Be 'always()'
     }
 
     It 'Isolates catalog deployment probes without releasing the lifecycle lease or refreshing its generation' {
@@ -355,7 +372,10 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
 
     It 'Keeps private receipt storage out of HCI consumers' {
         $consumerScript | Should -Not -Match 'HciImageReceipt|ReceiptStorageAccountName'
-        @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @('catalogMode', 'catalogOnly', 'operation', 'receiptETag', 'resumeRunId')
+        @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @(
+            'catalogMode', 'catalogOnly', 'consumerCommit', 'consumerGeneration', 'consumerJobId',
+            'consumerTestPath', 'operation', 'receiptETag', 'resumeRunId'
+        )
         ($manual | ConvertTo-Json -Depth 30) | Should -Not -Match 'upload-artifact|storageAccountKey|storageSasToken'
     }
 

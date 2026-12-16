@@ -21,8 +21,9 @@ on:
           - refresh-catalog
           - recover-catalog-receipt
           - recover-lease
+          - recover-consumer
       resumeRunId:
-        description: "Original lifecycle run ID for preparation completion, catalog refresh, diagnostics, or receipt recovery"
+        description: "Original run ID for lifecycle continuation or guarded consumer recovery"
         type: string
         required: false
       catalogMode:
@@ -43,6 +44,22 @@ on:
         type: boolean
         required: false
         default: false
+      consumerJobId:
+        description: "Exact failed consumer job ID; recover-consumer only"
+        type: string
+        required: false
+      consumerTestPath:
+        description: "Exact logical-network test path; recover-consumer only"
+        type: string
+        required: false
+      consumerGeneration:
+        description: "Exact expected fixture generation; recover-consumer only"
+        type: string
+        required: false
+      consumerCommit:
+        description: "Exact original run commit SHA; recover-consumer only"
+        type: string
+        required: false
 permissions: {}
 
 jobs:
@@ -686,6 +703,101 @@ jobs:
       environmentGeneration: ${{ steps.lifecycle.outputs.environmentGeneration }}
       environmentState: ${{ steps.lifecycle.outputs.environmentState }}
     steps: *preparation-steps
+
+  job_recover_consumer:
+    name: "Recover rejected fork consumer"
+    if: ${{ inputs.operation == 'recover-consumer' && github.repository == 'chirag1603/bicep-registry-modules' && github.ref == 'refs/heads/users/chirag1603/hci-readonly-preflight' }}
+    needs: job_select_subscription
+    environment: avm-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    concurrency:
+      group: ${{ needs.job_select_subscription.outputs.environmentConcurrencyGroup }}
+      queue: max
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: "Checkout shared lease implementation"
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: Azure/azure-verified-modules-tools
+          ref: 8ef14f51a42975d3778151a7fcd01c3470e4abd8
+          path: .tools
+          persist-credentials: false
+      - name: "Set environment"
+        uses: ./.github/actions/templates/avm-setEnvironment
+        with:
+          removeDeployment: "false"
+      - name: "Verify recovery subscription and concurrency identity"
+        id: target
+        shell: pwsh
+        env:
+          LOCK_CONFIG: ${{ vars.AVM_AZURE_LOCAL_ENVIRONMENT_LOCK }}
+          CONCURRENCY_GROUP: ${{ needs.job_select_subscription.outputs.environmentConcurrencyGroup }}
+          HCI_HOST_IMAGE_SOURCE: ${{ vars.HCI_HOST_IMAGE_SOURCE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:HCI_HOST_IMAGE_SOURCE -cne 'managed') { throw 'This fork recovery requires the existing managed-image fixture.' }
+          . (Join-Path $env:GITHUB_WORKSPACE '.tools' 'repository-management' 'shared' 'GroupSettings.ps1')
+          $lock = ConvertFrom-AvmAzureLocalEnvironmentLock -Json $env:LOCK_CONFIG
+          $subscription = ([guid]$lock.fixtureResourceGroupId.Split('/')[2]).ToString('D')
+          $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+            [Text.Encoding]::UTF8.GetBytes($subscription))).ToLowerInvariant()
+          if ($env:CONCURRENCY_GROUP -cne "avm-hci-$key") { throw 'Recovery does not hold the canonical fixture concurrency group.' }
+          "subscriptionId=$subscription" >> $env:GITHUB_OUTPUT
+      - name: "Log in to the reserved subscription"
+        uses: azure/login@7ddb5af1ef8758cf1353cf3b42f940aee27ba21c # v3.0.2
+        with:
+          client-id: ${{ vars.VALIDATE_CLIENT_ID || secrets.VALIDATE_CLIENT_ID }}
+          tenant-id: ${{ vars.VALIDATE_TENANT_ID || secrets.VALIDATE_TENANT_ID }}
+          subscription-id: ${{ steps.target.outputs.subscriptionId }}
+          enable-AzPSSession: true
+      - name: "Verify and recover only the rejected consumer"
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCK_CONFIG: ${{ vars.AVM_AZURE_LOCAL_ENVIRONMENT_LOCK }}
+          SUBSCRIPTION_ID: ${{ steps.target.outputs.subscriptionId }}
+          TENANT_ID: ${{ vars.VALIDATE_TENANT_ID || secrets.VALIDATE_TENANT_ID }}
+          ORIGINAL_RUN_ID: ${{ inputs.resumeRunId }}
+          ORIGINAL_JOB_ID: ${{ inputs.consumerJobId }}
+          ORIGINAL_COMMIT: ${{ inputs.consumerCommit }}
+          TEST_PATH: ${{ inputs.consumerTestPath }}
+          EXPECTED_GENERATION: ${{ inputs.consumerGeneration }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version 3.0
+          . (Join-Path $env:GITHUB_WORKSPACE '.tools' '.github' 'actions' 'azure-local-environment-lease' 'Invoke-AzureLocalEnvironmentLease.ps1')
+          . (Join-Path $env:GITHUB_WORKSPACE 'utilities' 'pipelines' 'sharedScripts' 'Repair-HciRejectedConsumer.ps1')
+          $modulePath = 'avm/res/azure-stack-hci/logical-network'
+          if ($env:TEST_PATH -cnotmatch '^tests/e2e/(defaults|waf-aligned)/main\.test\.bicep$') {
+            throw 'Recovery requires the exact rejected logical-network scenario.'
+          }
+          $owner = Get-HciEnvironmentKey -Value "$env:GITHUB_REPOSITORY|$env:ORIGINAL_RUN_ID|$modulePath|$env:TEST_PATH"
+          $context = Get-HciEnvironmentContext -RepoRootPath $env:GITHUB_WORKSPACE `
+            -SubscriptionId $env:SUBSCRIPTION_ID -TenantId $env:TENANT_ID -Owner $owner
+          $result = Repair-HciRejectedConsumer -Context $context `
+            -LockConfig (ConvertFrom-Json -InputObject $env:LOCK_CONFIG -AsHashtable) `
+            -Repository $env:GITHUB_REPOSITORY -RunId $env:ORIGINAL_RUN_ID -JobId $env:ORIGINAL_JOB_ID `
+            -ExpectedCommit $env:ORIGINAL_COMMIT -Branch $env:GITHUB_REF_NAME `
+            -ModulePath $modulePath -TestPath $env:TEST_PATH -ExpectedGeneration $env:EXPECTED_GENERATION `
+            -RecoveryRunIdentity "$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID" `
+            -AuditPath (Join-Path $env:RUNNER_TEMP 'hci-consumer-recovery.json') -Confirm:$false
+          $result | ConvertTo-Json -Compress | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - name: "Preserve recovery evidence"
+        if: always()
+        shell: pwsh
+        run: |
+          $audit = Join-Path $env:RUNNER_TEMP 'hci-consumer-recovery.json'
+          if (Test-Path -LiteralPath $audit) {
+            Get-Content -LiteralPath $audit -Raw | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
 
   job_teardown:
     name: "Tear down environment"
