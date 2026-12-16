@@ -1,7 +1,5 @@
 targetScope = 'subscription'
 
-extension microsoftGraphV1
-
 import { preparedHciEnvironmentType } from '../../../../../../../utilities/e2e-template-assets/module-specific/azure-stack-hci/consumer.types.bicep'
 
 metadata name = 'WAF-aligned'
@@ -17,182 +15,17 @@ param serviceShort string = 'ashlnwaf'
 @description('Optional. A token to inject into the name of each resource. This value can be automatically injected by the CI.')
 param namePrefix string = '#_namePrefix_#'
 
-@description('Optional. An existing built-in service principal object ID for offline validation. When omitted, resolve it through Microsoft Graph.')
-param builtInServicePrincipalObjectId string?
-
-@description('Optional. Validated persistent dependencies supplied by reserved Azure Local CI. Omit for a cold build.')
-param preparedHciEnvironment preparedHciEnvironmentType?
-
-@description('Required. The password of the LCM deployment user and local administrator accounts.')
-@secure()
-param arbLocalAdminAndDeploymentUserPass string = ''
-
-@description('Required. The app ID of the service principal used for the Azure Stack HCI Resource Bridge deployment.')
-@secure()
-#disable-next-line secure-parameter-default
-param arbDeploymentAppId string = ''
-
-@description('Required. The service principal ID of the service principal used for the Azure Stack HCI Resource Bridge deployment. The service principal must have Contributor role assigned.')
-@secure()
-#disable-next-line secure-parameter-default
-param arbDeploymentSPObjectId string = ''
-
-@description('Required. The secret of the service principal used for the Azure Stack HCI Resource Bridge deployment.')
-@secure()
-#disable-next-line secure-parameter-default
-param arbDeploymentServicePrincipalSecret string = ''
-
-@description('Optional. The resource ID of a pre-baked Azure Compute Gallery image for the HCI host VM. Injected via CI-hciHostImageReferenceId secret.')
-@secure()
-#disable-next-line secure-parameter-default
-param hciHostImageReferenceId string = ''
+@description('Required. Validated persistent dependencies supplied by reserved Azure Local CI.')
+param preparedHciEnvironment preparedHciEnvironmentType
 
 var enforcedLocation = loadJsonContent(
   '../../../../../../../utilities/e2e-template-assets/module-specific/azure-stack-hci/environment.json',
   'location'
 )
 
-resource hciResourceProvider 'Microsoft.Graph/servicePrincipals@v1.0' existing = if (builtInServicePrincipalObjectId == null && preparedHciEnvironment == null) {
-  appId: '1412d89f-b8a8-4111-b4fd-e82905cbd85d'
-}
-
 resource resourceGroup 'Microsoft.Resources/resourceGroups@2024-03-01' = {
   name: resourceGroupName
   location: enforcedLocation
-}
-
-module nestedDependencies '../../../../../../../utilities/e2e-template-assets/module-specific/azure-stack-hci/dependencies/dependencies.bicep' = if (preparedHciEnvironment == null) {
-  name: '${uniqueString(deployment().name, enforcedLocation)}-test-nestedDependencies-${serviceShort}'
-  scope: resourceGroup
-  params: {
-    clusterName: '${namePrefix}${serviceShort}1'
-    clusterWitnessStorageAccountName: 'dep${namePrefix}wst${serviceShort}'
-    keyVaultDiagnosticStorageAccountName: 'dep${namePrefix}st${serviceShort}'
-    keyVaultName: 'dep-${namePrefix}-kv-${serviceShort}'
-    userAssignedIdentityName: 'dep-${namePrefix}-msi-${serviceShort}'
-    maintenanceConfigurationName: 'dep-${namePrefix}-mc-${serviceShort}'
-    maintenanceConfigurationAssignmentName: 'dep-${namePrefix}-mca-${serviceShort}'
-    HCIHostVirtualMachineScaleSetName: 'dep-${namePrefix}-hvmss-${serviceShort}'
-    virtualNetworkName: 'dep-${namePrefix}-vnet-${serviceShort}'
-    networkSecurityGroupName: 'dep-${namePrefix}-nsg-${serviceShort}'
-    networkInterfaceName: 'dep-${namePrefix}-mice-${serviceShort}'
-    virtualMachineName: 'dep-${namePrefix}-vm-${serviceShort}'
-    arbDeploymentAppId: arbDeploymentAppId
-    arbDeploymentServicePrincipalSecret: arbDeploymentServicePrincipalSecret
-    arbDeploymentSPObjectId: arbDeploymentSPObjectId
-    deploymentUserPassword: arbLocalAdminAndDeploymentUserPass
-    localAdminPassword: arbLocalAdminAndDeploymentUserPass
-    location: enforcedLocation
-    hciHostImageReferenceId: hciHostImageReferenceId
-  }
-}
-
-module azlocal 'br/public:avm/res/azure-stack-hci/cluster:0.4.0' = if (preparedHciEnvironment == null) {
-  name: '${uniqueString(deployment().name, enforcedLocation)}-test-clustermodule-${serviceShort}'
-  scope: resourceGroup
-  params: {
-    name: nestedDependencies!.outputs.clusterName
-    deploymentUser: 'deployUser'
-    deploymentUserPassword: arbLocalAdminAndDeploymentUserPass
-    localAdminUser: 'Administrator'
-    localAdminPassword: arbLocalAdminAndDeploymentUserPass
-    servicePrincipalId: arbDeploymentAppId
-    servicePrincipalSecret: arbDeploymentServicePrincipalSecret
-    hciResourceProviderObjectId: builtInServicePrincipalObjectId != null
-      ? builtInServicePrincipalObjectId!
-      : hciResourceProvider!.id
-    deploymentSettings: {
-      customLocationName: '${namePrefix}${serviceShort}-location'
-      clusterNodeNames: nestedDependencies!.outputs.clusterNodeNames
-      clusterWitnessStorageAccountName: nestedDependencies!.outputs.clusterWitnessStorageAccountName
-      defaultGateway: '172.20.0.1'
-      deploymentPrefix: 'a${take(uniqueString(namePrefix, serviceShort), 7)}' // ensure deployment prefix starts with a letter to match '^(?=.{1,8}$)([a-zA-Z])(\-?[a-zA-Z\d])*$'
-      dnsServers: ['172.20.0.1']
-      domainFqdn: 'hci.local'
-      domainOUPath: nestedDependencies!.outputs.domainOUPath
-      startingIPAddress: '172.20.0.55'
-      endingIPAddress: '172.20.0.65'
-      enableStorageAutoIp: true
-      keyVaultName: nestedDependencies!.outputs.keyVaultName
-      networkIntents: [
-        {
-          adapter: [
-            'FABRIC'
-            'FABRIC2'
-          ]
-          name: 'ManagementCompute'
-          overrideAdapterProperty: true
-          adapterPropertyOverrides: {
-            jumboPacket: '9014'
-            networkDirect: 'Disabled'
-            networkDirectTechnology: 'iWARP'
-          }
-          overrideQosPolicy: false
-          qosPolicyOverrides: {
-            bandwidthPercentageSMB: '50'
-            priorityValue8021ActionCluster: '7'
-            priorityValue8021ActionSMB: '3'
-          }
-          overrideVirtualSwitchConfiguration: false
-          virtualSwitchConfigurationOverrides: {
-            enableIov: 'true'
-            loadBalancingAlgorithm: 'Dynamic'
-          }
-          trafficType: [
-            'Management'
-            'Compute'
-          ]
-        }
-        {
-          adapter: [
-            'StorageA'
-            'StorageB'
-          ]
-          name: 'Storage'
-          overrideAdapterProperty: true
-          adapterPropertyOverrides: {
-            jumboPacket: '9014'
-            networkDirect: 'Disabled'
-            networkDirectTechnology: 'iWARP'
-          }
-          overrideQosPolicy: true
-          qosPolicyOverrides: {
-            bandwidthPercentageSMB: '50'
-            priorityValue8021ActionCluster: '7'
-            priorityValue8021ActionSMB: '3'
-          }
-          overrideVirtualSwitchConfiguration: false
-          virtualSwitchConfigurationOverrides: {
-            enableIov: 'true'
-            loadBalancingAlgorithm: 'Dynamic'
-          }
-          trafficType: ['Storage']
-        }
-      ]
-      storageConnectivitySwitchless: false
-      storageNetworks: [
-        {
-          name: 'Storage1Network'
-          adapterName: 'StorageA'
-          vlan: '711'
-        }
-        {
-          name: 'Storage2Network'
-          adapterName: 'StorageB'
-          vlan: '712'
-        }
-      ]
-      subnetMask: '255.255.255.0'
-    }
-  }
-}
-
-resource customLocation 'Microsoft.ExtendedLocation/customLocations@2021-08-15' existing = if (preparedHciEnvironment == null) {
-  scope: resourceGroup
-  name: '${namePrefix}${serviceShort}-location'
-  dependsOn: [
-    azlocal
-  ]
 }
 
 module testDeployment '../../../main.bicep' = {
@@ -200,10 +33,8 @@ module testDeployment '../../../main.bicep' = {
   scope: resourceGroup
   params: {
     name: '${namePrefix}${serviceShort}logicalnetwork'
-    customLocationResourceId: preparedHciEnvironment != null
-      ? preparedHciEnvironment.customLocationResourceId
-      : customLocation!.id
-    vmSwitchName: preparedHciEnvironment != null ? preparedHciEnvironment.vSwitchName : azlocal!.outputs.vSwitchName
+    customLocationResourceId: preparedHciEnvironment.customLocationResourceId
+    vmSwitchName: preparedHciEnvironment.vSwitchName
     ipAllocationMethod: 'Static'
     addressPrefix: '172.20.0.0/24'
     ipPools: [

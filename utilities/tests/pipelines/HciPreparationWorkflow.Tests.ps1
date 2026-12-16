@@ -407,7 +407,7 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
         $consumerScript.IndexOf('Test-CleanupResourceAbsent') | Should -BeLessThan $consumerScript.IndexOf('Exit-HciEnvironment')
     }
 
-    It 'Keeps all sixteen target deployments active and makes only non-cluster foundations conditional' {
+    It 'Keeps all sixteen target deployments active and only retains cold-build foundations outside logical-network' {
         $fixtures = @($compiled.Keys | Where-Object { $_ -like '*/main.test.bicep' })
         $fixtures.Count | Should -Be 16
         foreach ($path in $fixtures) {
@@ -416,6 +416,9 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
             if ($path -like 'avm/res/azure-stack-hci/cluster/*') {
                 $template.parameters.Contains('preparedHciEnvironment') | Should -BeFalse
                 $template.resources.nestedDependencies.Contains('condition') | Should -BeFalse
+            } elseif ($path -like 'avm/res/azure-stack-hci/logical-network/*') {
+                $template.resources.Contains('nestedDependencies') | Should -BeFalse
+                $template.resources.Contains('azlocal') | Should -BeFalse
             } else {
                 $template.parameters.Contains('preparedHciEnvironment') | Should -BeTrue
                 $template.resources.nestedDependencies.condition | Should -Be "[equals(parameters('preparedHciEnvironment'), null())]"
@@ -424,6 +427,22 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
                     Should -Match "parameters\('preparedHciEnvironment'\)"
             }
         }
+    }
+
+    It 'Requires the prepared foundation without provisioning dependencies for logical-network <scenario>' -ForEach @(
+        @{ scenario = 'defaults' }
+        @{ scenario = 'waf-aligned' }
+    ) {
+        $template = $compiled["avm/res/azure-stack-hci/logical-network/tests/e2e/$scenario/main.test.bicep"]
+        $parameter = $template.parameters.preparedHciEnvironment
+        $parameter.Contains('defaultValue') | Should -BeFalse
+        $parameter.nullable | Should -Not -BeTrue
+        $template.definitions.preparedHciEnvironmentType.nullable | Should -Not -BeTrue
+        @($template.resources.Keys | Sort-Object) | Should -Be @('resourceGroup', 'testDeployment')
+        Get-ParameterExpression $template.resources.testDeployment.properties.parameters.customLocationResourceId |
+            Should -Be "[parameters('preparedHciEnvironment').customLocationResourceId]"
+        Get-ParameterExpression $template.resources.testDeployment.properties.parameters.vmSwitchName |
+            Should -Be "[parameters('preparedHciEnvironment').vSwitchName]"
     }
 
     It 'Compiles every reserved fixture from the Australia East shared configuration' {
@@ -444,8 +463,10 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
                 $location = $template.variables[$Matches.variable]
             }
             $location | Should -BeExactly $environment.location
-            Get-ParameterExpression $template.resources.nestedDependencies.properties.parameters.location |
-                Should -Be $template.resources.resourceGroup.location
+            if ($template.resources.Contains('nestedDependencies')) {
+                Get-ParameterExpression $template.resources.nestedDependencies.properties.parameters.location |
+                    Should -Be $template.resources.resourceGroup.location
+            }
         }
         foreach ($name in @('dependencies', 'cluster', 'network')) {
             Get-ParameterExpression $compiled['foundation.bicep'].resources[$name].properties.parameters.location |
