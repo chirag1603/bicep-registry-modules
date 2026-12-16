@@ -41,16 +41,21 @@ function Get-HciRejectedConsumerEvidence {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the original job log.' }
     $log = [regex]::Replace(($logLines -join "`n"), '\x1b\[[0-9;]*m', '')
     $invocation = "Running avm test e2e --ecosystem bicep --example '$TestPath' --phase Deploy for '$ModulePath';"
-    $rejection = "##[error]avm test e2e failed: Native Bicep e2e rejects reserved tag 'Azure Local': protected whole-lifecycle locking is not implemented. No registry fallback is invoked."
-    if (-not $log.Contains($invocation) -or -not $log.Contains($rejection) -or
+    $rejections = @(
+        "##[error]avm test e2e failed: Native Bicep e2e rejects reserved tag 'Azure Local': protected whole-lifecycle locking is not implemented. No registry fallback is invoked."
+        '##[error]avm test e2e failed: Bicep e2e -ManagementGroupId must be a safe group name, not an ARM resource ID.'
+    )
+    $matchedRejections = @($rejections | Where-Object { $log.Contains($_) })
+    if (-not $log.Contains($invocation) -or $matchedRejections.Count -ne 1 -or
         $log.Contains('Saved clean-up state for') -or $log -match 'Starting New-Az\w+Deployment') {
-        throw 'Recovery only supports the proven native reserved-tag rejection before deployment submission.'
+        throw 'Recovery only supports a proven native admission rejection before deployment submission.'
     }
     return @{
         RunId = $RunId
         JobId = $JobId
         RunAttempt = $run.run_attempt
         Commit = $run.head_sha
+        AdmissionError = $matchedRejections[0]
         Url = "https://github.com/$Repository/actions/runs/$RunId"
     }
 }

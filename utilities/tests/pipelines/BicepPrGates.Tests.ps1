@@ -73,7 +73,7 @@ Describe 'Bicep PR check reporter caller contract' {
         $forkCheck.permissions.'id-token' | Should -BeExactly 'write'
         $forkCheck.strategy.'fail-fast' | Should -BeFalse
         $forkCheck.strategy.matrix | Should -BeExactly $upstreamCheck.strategy.matrix
-        $forkCheck.uses | Should -BeExactly 'chirag1603/azure-verified-modules-tools/.github/workflows/bicep-module-runtime.yml@23ab4b8a170fe6607a9f524d7506cf49bcd900dd'
+        $forkCheck.uses | Should -BeExactly 'chirag1603/azure-verified-modules-tools/.github/workflows/bicep-module-runtime.yml@d15a30b34f891f1c3a252e46c3e8d374ede21a3e'
         $forkCheck.with.Count | Should -Be $upstreamCheck.with.Count
         foreach ($name in $upstreamCheck.with.Keys) {
             if ($name -eq 'tools-ref') { continue }

@@ -184,8 +184,14 @@ Describe 'Rejected consumer GitHub evidence' {
     }
     AfterEach { $global:LASTEXITCODE = $script:oldExitCode }
 
-    It 'accepts only exact latest-attempt terminal evidence of admission rejection' {
-        (Get-HciRejectedConsumerEvidence @script:evidenceParameters).RunAttempt | Should -Be 1
+    It 'accepts exact latest-attempt terminal evidence of <Rejection> rejection' -ForEach @(
+        @{ Rejection = 'reserved tag'; RejectionMessage = "##[error]avm test e2e failed: Native Bicep e2e rejects reserved tag 'Azure Local': protected whole-lifecycle locking is not implemented. No registry fallback is invoked." }
+        @{ Rejection = 'management-group input'; RejectionMessage = '##[error]avm test e2e failed: Bicep e2e -ManagementGroupId must be a safe group name, not an ARM resource ID.' }
+    ) {
+        $script:logs[1] = $RejectionMessage
+        $evidence = Get-HciRejectedConsumerEvidence @script:evidenceParameters
+        $evidence.RunAttempt | Should -Be 1
+        $evidence.AdmissionError | Should -BeExactly $RejectionMessage
     }
 
     It 'rejects <Case>' -ForEach @(
@@ -195,6 +201,7 @@ Describe 'Rejected consumer GitHub evidence' {
         @{ Case = 'a submitted deployment' }
         @{ Case = 'a cleanup receipt' }
         @{ Case = 'an unrelated failure' }
+        @{ Case = 'ambiguous admission errors' }
     ) {
         switch ($Case) {
             'an active run' { $script:run.status = 'in_progress' }
@@ -203,6 +210,9 @@ Describe 'Rejected consumer GitHub evidence' {
             'a submitted deployment' { $script:logs += 'Starting New-AzSubscriptionDeployment' }
             'a cleanup receipt' { $script:logs += 'Saved clean-up state for test' }
             'an unrelated failure' { $script:logs = @('Unrelated failure') }
+            'ambiguous admission errors' {
+                $script:logs += '##[error]avm test e2e failed: Bicep e2e -ManagementGroupId must be a safe group name, not an ARM resource ID.'
+            }
         }
         { Get-HciRejectedConsumerEvidence @script:evidenceParameters } | Should -Throw
     }
