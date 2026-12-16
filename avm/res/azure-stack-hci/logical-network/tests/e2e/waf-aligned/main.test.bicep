@@ -29,7 +29,7 @@ resource resourceGroup 'Microsoft.Resources/resourceGroups@2024-03-01' = {
 }
 
 module testDeployment '../../../main.bicep' = {
-  name: '${uniqueString(deployment().name, enforcedLocation)}-logicalNetwork-${serviceShort}'
+  name: '${uniqueString(deployment().name, enforcedLocation)}-test-logicalNetwork-${serviceShort}'
   scope: resourceGroup
   params: {
     name: '${namePrefix}${serviceShort}logicalnetwork'
