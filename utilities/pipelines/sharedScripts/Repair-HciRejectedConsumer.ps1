@@ -41,14 +41,20 @@ function Get-HciRejectedConsumerEvidence {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the original job log.' }
     $log = [regex]::Replace(($logLines -join "`n"), '\x1b\[[0-9;]*m', '')
     $invocation = "Running avm test e2e --ecosystem bicep --example '$TestPath' --phase Deploy for '$ModulePath';"
+    $repositoryName = $Repository.Split('/')[1]
+    $templatePath = "/home/runner/work/$repositoryName/$repositoryName/$ModulePath/$TestPath"
+    $tokenRejection = "##[error]avm test e2e failed: Unresolved Bicep test tokens in '$templatePath': moduleVersion."
+    $missingCleanupState = '##[warning]No files were found with the provided path: /home/runner/work/_temp/avm-bicep-state/*.json. No artifacts will be uploaded.'
     $rejections = @(
         "##[error]avm test e2e failed: Native Bicep e2e rejects reserved tag 'Azure Local': protected whole-lifecycle locking is not implemented. No registry fallback is invoked."
         '##[error]avm test e2e failed: Bicep e2e -ManagementGroupId must be a safe group name, not an ARM resource ID.'
+        $tokenRejection
     )
     $matchedRejections = @($rejections | Where-Object { $log.Contains($_) })
     if (-not $log.Contains($invocation) -or $matchedRejections.Count -ne 1 -or
+        ($matchedRejections -ccontains $tokenRejection -and -not $log.Contains($missingCleanupState)) -or
         $log.Contains('Saved clean-up state for') -or $log -match 'Starting New-Az\w+Deployment') {
-        throw 'Recovery only supports a proven native admission rejection before deployment submission.'
+        throw 'Recovery only supports a proven native rejection before deployment submission.'
     }
     return @{
         RunId = $RunId

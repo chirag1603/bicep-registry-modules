@@ -169,6 +169,8 @@ Describe 'Rejected consumer GitHub evidence' {
             "Running avm test e2e --ecosystem bicep --example 'tests/e2e/waf-aligned/main.test.bicep' --phase Deploy for 'avm/res/azure-stack-hci/logical-network';"
             "##[error]avm test e2e failed: Native Bicep e2e rejects reserved tag 'Azure Local': protected whole-lifecycle locking is not implemented. No registry fallback is invoked."
         )
+        $script:tokenRejection = "##[error]avm test e2e failed: Unresolved Bicep test tokens in '/home/runner/work/fork/fork/avm/res/azure-stack-hci/logical-network/tests/e2e/waf-aligned/main.test.bicep': moduleVersion."
+        $script:missingCleanupState = '##[warning]No files were found with the provided path: /home/runner/work/_temp/avm-bicep-state/*.json. No artifacts will be uploaded.'
         $script:oldExitCode = $global:LASTEXITCODE
         Mock gh {
             $global:LASTEXITCODE = 0
@@ -210,6 +212,35 @@ Describe 'Rejected consumer GitHub evidence' {
             'a submitted deployment' { $script:logs += 'Starting New-AzSubscriptionDeployment' }
             'a cleanup receipt' { $script:logs += 'Saved clean-up state for test' }
             'an unrelated failure' { $script:logs = @('Unrelated failure') }
+            'ambiguous admission errors' {
+                $script:logs += '##[error]avm test e2e failed: Bicep e2e -ManagementGroupId must be a safe group name, not an ARM resource ID.'
+            }
+        }
+        { Get-HciRejectedConsumerEvidence @script:evidenceParameters } | Should -Throw
+    }
+
+    It 'accepts the exact unresolved module-version rejection only with confirmed missing cleanup state' {
+        $script:logs[1] = $script:tokenRejection
+        $script:logs += $script:missingCleanupState
+        $evidence = Get-HciRejectedConsumerEvidence @script:evidenceParameters
+        $evidence.AdmissionError | Should -BeExactly $script:tokenRejection
+    }
+
+    It 'rejects module-version recovery with <Case>' -ForEach @(
+        @{ Case = 'no cleanup-state absence evidence' }
+        @{ Case = 'a different test path' }
+        @{ Case = 'another unresolved token' }
+        @{ Case = 'a submitted deployment' }
+        @{ Case = 'a saved cleanup state' }
+        @{ Case = 'ambiguous admission errors' }
+    ) {
+        $script:logs[1] = $script:tokenRejection
+        if ($Case -ne 'no cleanup-state absence evidence') { $script:logs += $script:missingCleanupState }
+        switch ($Case) {
+            'a different test path' { $script:logs[1] = $script:tokenRejection.Replace('/waf-aligned/', '/defaults/') }
+            'another unresolved token' { $script:logs[1] = $script:tokenRejection.Replace('moduleVersion.', 'moduleVersion, unknown.') }
+            'a submitted deployment' { $script:logs += 'Starting New-AzSubscriptionDeployment' }
+            'a saved cleanup state' { $script:logs += 'Saved clean-up state for test' }
             'ambiguous admission errors' {
                 $script:logs += '##[error]avm test e2e failed: Bicep e2e -ManagementGroupId must be a safe group name, not an ARM resource ID.'
             }
