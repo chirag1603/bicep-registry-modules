@@ -59,7 +59,7 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
             'refresh-catalog', 'recover-catalog-receipt', 'recover-lease', 'recover-consumer'
         )
         @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @(
-            'catalogMode', 'catalogOnly', 'consumerCommit', 'consumerGeneration', 'consumerJobId',
+            'catalogMode', 'catalogOnly', 'consumerCleanupArtifact', 'consumerCommit', 'consumerGeneration', 'consumerJobId', 'consumerModulePath',
             'consumerTestPath', 'operation', 'receiptETag', 'resumeRunId'
         )
         $invoke = $prepareSteps | Where-Object name -EQ 'Advance the recorded lifecycle operation'
@@ -79,6 +79,10 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
         $recover = $job.steps | Where-Object name -EQ 'Verify and recover only the rejected consumer'
         $recover.env.ORIGINAL_RUN_ID | Should -Be '${{ inputs.resumeRunId }}'
         $recover.env.ORIGINAL_JOB_ID | Should -Be '${{ inputs.consumerJobId }}'
+        $recover.env.MODULE_PATH | Should -Be '${{ inputs.consumerModulePath }}'
+        $recover.env.CLEANUP_ARTIFACT | Should -Be '${{ inputs.consumerCleanupArtifact }}'
+        $recover.run | Should -Match 'gh run download \$env:ORIGINAL_RUN_ID --repo \$env:GITHUB_REPOSITORY --name \$env:CLEANUP_ARTIFACT'
+        $recover.run | Should -Match 'cleanupEvidence.CleanupStatePath'
         $recover.run | Should -Match 'Repair-HciRejectedConsumer'
         $recover.run | Should -Not -Match 'Remove-Az|New-Az|RecoverLease|Recreate'
         ($job.steps | Where-Object name -EQ 'Preserve recovery evidence').if | Should -Be 'always()'
@@ -373,7 +377,7 @@ Describe 'Reserved Azure Local workflow and fixture wiring' {
     It 'Keeps private receipt storage out of HCI consumers' {
         $consumerScript | Should -Not -Match 'HciImageReceipt|ReceiptStorageAccountName'
         @($manual.on.workflow_dispatch.inputs.Keys | Sort-Object) | Should -Be @(
-            'catalogMode', 'catalogOnly', 'consumerCommit', 'consumerGeneration', 'consumerJobId',
+            'catalogMode', 'catalogOnly', 'consumerCleanupArtifact', 'consumerCommit', 'consumerGeneration', 'consumerJobId', 'consumerModulePath',
             'consumerTestPath', 'operation', 'receiptETag', 'resumeRunId'
         )
         ($manual | ConvertTo-Json -Depth 30) | Should -Not -Match 'upload-artifact|storageAccountKey|storageSasToken'

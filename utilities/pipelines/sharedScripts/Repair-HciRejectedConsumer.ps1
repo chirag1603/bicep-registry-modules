@@ -9,7 +9,8 @@ function Get-HciRejectedConsumerEvidence {
         [Parameter(Mandatory)] [ValidatePattern('^[0-9a-f]{40}$')] [string] $ExpectedCommit,
         [Parameter(Mandatory)] [string] $Branch,
         [Parameter(Mandatory)] [string] $ModulePath,
-        [Parameter(Mandatory)] [string] $TestPath
+        [Parameter(Mandatory)] [string] $TestPath,
+        [switch] $CleanedCapacityFailure
     )
 
     $runJson = gh api "repos/$Repository/actions/runs/$RunId"
@@ -41,6 +42,30 @@ function Get-HciRejectedConsumerEvidence {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the original job log.' }
     $log = [regex]::Replace(($logLines -join "`n"), '\x1b\[[0-9;]*m', '')
     $invocation = "Running avm test e2e --ecosystem bicep --example '$TestPath' --phase Deploy for '$ModulePath';"
+    if ($CleanedCapacityFailure) {
+        if ($ModulePath -cne 'avm/res/hybrid-container-service/provisioned-cluster-instance' -or
+            $TestPath -cnotmatch '^tests/e2e/(defaults|waf-aligned)/main\.test\.bicep$' -or
+            -not $log.Contains($invocation) -or
+            $log -cnotmatch '(?m)^.*##\[error\].*error: code: ClusterPrecheckFailed;.*OutOfCapacity' -or
+            $log -cnotmatch '(?m)^.*\d{4}-\d{2}-\d{2}T[0-9:.]+Z avm test cleanup: pass\r?$') {
+            throw 'Capacity recovery requires the exact AKS scenario, capacity failure and successful cleanup log.'
+        }
+        foreach ($entry in @{
+                'Complete Azure Local consumer' = 'skipped'
+                'Retry deleting leftover test resources (only if an earlier step failed)' = 'success'
+                'Upload clean-up state for later recovery' = 'success'
+            }.GetEnumerator()) {
+            $steps = @($job.steps | Where-Object name -CEQ $entry.Key)
+            if ($steps.Count -ne 1 -or $steps[0].status -cne 'completed' -or $steps[0].conclusion -cne $entry.Value) {
+                throw 'Capacity recovery requires successful cleanup and preserved state from the failed job.'
+            }
+        }
+        return @{
+            RunId = $RunId; JobId = $JobId; RunAttempt = $run.run_attempt; Commit = $run.head_sha
+            AdmissionError = 'ClusterPrecheckFailed/OutOfCapacity; cleanup completed'
+            Url = "https://github.com/$Repository/actions/runs/$RunId"
+        }
+    }
     $repositoryName = $Repository.Split('/')[1]
     $templatePath = "/home/runner/work/$repositoryName/$repositoryName/$ModulePath/$TestPath"
     $tokenRejection = "##[error]avm test e2e failed: Unresolved Bicep test tokens in '$templatePath': moduleVersion."
@@ -63,6 +88,50 @@ function Get-HciRejectedConsumerEvidence {
         Commit = $run.head_sha
         AdmissionError = $matchedRejections[0]
         Url = "https://github.com/$Repository/actions/runs/$RunId"
+    }
+}
+
+function Assert-HciCleanedCapacityState {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)] [hashtable] $State,
+        [Parameter(Mandatory)] [hashtable] $Context,
+        [Parameter(Mandatory)] [hashtable] $LockConfig,
+        [Parameter(Mandatory)] [string] $RunIdentity,
+        [Parameter(Mandatory)] [string] $ModulePath,
+        [Parameter(Mandatory)] [string] $TestPath,
+        [Parameter(Mandatory)] [string] $ExpectedGeneration
+    )
+
+    $consumer = $State.azureLocalConsumer
+    if ($State.schemaVersion -ne 4 -or $State.status -cne 'Complete' -or
+        $State.environment -cne 'AzureCloud' -or $State.subscriptionId -ine $Context.SubscriptionId -or
+        $State.tenantId -ine $Context.TenantId -or $State.case.path -cne $TestPath -or
+        $consumer.ownerHash -cne $Context.Owner -or $consumer.generation -cne $ExpectedGeneration -or
+        $consumer.runIdentity -cne $RunIdentity -or $consumer.modulePath -cne $ModulePath -or
+        $consumer.testPath -cne $TestPath -or $consumer.testResourceGroupId -ine $Context.TestResourceGroupId -or
+        $consumer.subscriptionId -ine $Context.SubscriptionId -or $consumer.tenantId -ine $Context.TenantId) {
+        throw 'Cleanup state does not identify this exact completed AKS consumer.'
+    }
+    foreach ($field in @('storageAccountResourceId', 'fixtureResourceGroupId', 'containerName', 'blobName')) {
+        if ([string]::IsNullOrWhiteSpace($consumer[$field]) -or $consumer[$field] -cne $LockConfig[$field]) {
+            throw 'Cleanup state does not identify the configured shared lock.'
+        }
+    }
+    $resources = @($State.resources)
+    if ($resources.Count -eq 0 -or @($State.ownedResourceGroups).Count -ne 0 -or
+        @($resources | Where-Object { $_.id -ieq $Context.TestResourceGroupId }).Count -ne 1 -or
+        @($State.deployments).Count -ne 1 -or $State.deployments[0].status -cne 'Failed') {
+        throw 'Cleanup state does not prove a failed deployment with a fully removed disposable group.'
+    }
+    foreach ($resource in $resources) {
+        if ($resource.removed -isnot [bool] -or -not $resource.removed -or
+            $resource.postProcessed -isnot [bool] -or -not $resource.postProcessed -or
+            @($resource.managedResourceGroupIds).Count -ne 0 -or
+            ($resource.id -ine $Context.TestResourceGroupId -and
+                -not ([string]$resource.id).StartsWith("$($Context.TestResourceGroupId)/", [StringComparison]::OrdinalIgnoreCase))) {
+            throw 'Cleanup state contains unfinished work or resources outside the exact disposable group.'
+        }
     }
 }
 
@@ -115,7 +184,8 @@ function Repair-HciRejectedConsumer {
         [Parameter(Mandatory)] [string] $TestPath,
         [Parameter(Mandatory)] [ValidatePattern('^[0-9a-f]{32}$')] [string] $ExpectedGeneration,
         [Parameter(Mandatory)] [string] $RecoveryRunIdentity,
-        [Parameter(Mandatory)] [string] $AuditPath
+        [Parameter(Mandatory)] [string] $AuditPath,
+        [string] $CleanupStatePath
     )
 
     $ErrorActionPreference = 'Stop'
@@ -137,9 +207,21 @@ function Repair-HciRejectedConsumer {
         Repository = $Repository; RunId = $RunId; JobId = $JobId; ExpectedCommit = $ExpectedCommit
         Branch = $Branch; ModulePath = $ModulePath; TestPath = $TestPath
     }
+    $cleanupStateHash = $null
+    if ($CleanupStatePath) {
+        $file = Get-Item -LiteralPath $CleanupStatePath -ErrorAction Stop
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Cleanup evidence must be a regular file.'
+        }
+        $state = Get-Content -LiteralPath $CleanupStatePath -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable
+        Assert-HciCleanedCapacityState -State $state -Context $Context -LockConfig $LockConfig `
+            -RunIdentity "$Repository|$RunId" -ModulePath $ModulePath -TestPath $TestPath -ExpectedGeneration $ExpectedGeneration
+        $cleanupStateHash = (Get-FileHash -LiteralPath $CleanupStatePath -Algorithm SHA256).Hash
+        $evidenceParameters.CleanedCapacityFailure = $true
+    }
     $evidence = Get-HciRejectedConsumerEvidence @evidenceParameters
     $before = Get-HciConsumerRecoveryState -Context $Context -LeaseParameters $leaseParameters -ExpectedGeneration $ExpectedGeneration
-    if (-not $PSCmdlet.ShouldProcess($Context.GroupIds.control, "Recover only rejected consumer $owner and its cooperative lease")) {
+    if (-not $PSCmdlet.ShouldProcess($Context.GroupIds.control, "Recover only verified failed consumer $owner and its cooperative lease")) {
         return @{ Status = 'skipped' }
     }
     if (Test-Path -LiteralPath $AuditPath) { throw 'Recovery audit already exists and will not be overwritten.' }
@@ -154,6 +236,10 @@ function Repair-HciRejectedConsumer {
         PreviousLeaseETag = $before.ETag; PreviousState = $before.State
         DisposableResourceGroupId = $Context.TestResourceGroupId
         VerifiedAtUtc = [datetime]::UtcNow.ToString('o')
+        CleanupStateSha256 = $cleanupStateHash
+    }
+    if ($CleanupStatePath -and (Get-FileHash -LiteralPath $CleanupStatePath -Algorithm SHA256).Hash -cne $cleanupStateHash) {
+        throw 'Cleanup evidence changed before recovery; ownership is unchanged.'
     }
     Write-HciConsumerContext -Path $AuditPath -Context $audit
     if ($current.State -ceq 'InUse') {
@@ -167,7 +253,8 @@ function Repair-HciRejectedConsumer {
     if ($confirmed.RunAttempt -ne $evidence.RunAttempt) { throw 'The original run attempt changed; the lease is retained.' }
     $audit.Status = 'fixture-idle'
     Write-HciConsumerContext -Path $AuditPath -Context $audit
-    $reason = "Guarded consumer recovery $RecoveryRunIdentity; rejected run $RunId job $JobId; exact disposable group absent; prior ETag $($before.ETag)."
+    $failureKind = $CleanupStatePath ? 'cleaned capacity failure' : 'rejected'
+    $reason = "Guarded consumer recovery $RecoveryRunIdentity; $failureKind run $RunId job $JobId; exact disposable group absent; prior ETag $($before.ETag)."
     $released = Invoke-AzureLocalEnvironmentLease @leaseParameters -Operation recover -Mode consumer `
         -ExpectedOwnerHash $owner -ExpectedGeneration $ExpectedGeneration -OwnerInactiveConfirmed $true -RecoveryReason $reason
     if ($released.State -cne 'released' -or $released.OwnerHash -cne $owner -or $released.Generation -cne $ExpectedGeneration) {

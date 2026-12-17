@@ -49,7 +49,18 @@ on:
         type: string
         required: false
       consumerTestPath:
-        description: "Exact logical-network test path; recover-consumer only"
+        description: "Exact consumer test path; recover-consumer only"
+        type: string
+        required: false
+      consumerModulePath:
+        description: "Module owning the failed consumer; recover-consumer only"
+        type: choice
+        default: avm/res/azure-stack-hci/logical-network
+        options:
+          - avm/res/azure-stack-hci/logical-network
+          - avm/res/hybrid-container-service/provisioned-cluster-instance
+      consumerCleanupArtifact:
+        description: "Exact original-run cleanup artifact; required for a cleaned AKS capacity failure"
         type: string
         required: false
       consumerGeneration:
@@ -769,15 +780,36 @@ jobs:
           ORIGINAL_JOB_ID: ${{ inputs.consumerJobId }}
           ORIGINAL_COMMIT: ${{ inputs.consumerCommit }}
           TEST_PATH: ${{ inputs.consumerTestPath }}
+          MODULE_PATH: ${{ inputs.consumerModulePath }}
+          CLEANUP_ARTIFACT: ${{ inputs.consumerCleanupArtifact }}
           EXPECTED_GENERATION: ${{ inputs.consumerGeneration }}
         run: |
           $ErrorActionPreference = 'Stop'
           Set-StrictMode -Version 3.0
           . (Join-Path $env:GITHUB_WORKSPACE '.tools' '.github' 'actions' 'azure-local-environment-lease' 'Invoke-AzureLocalEnvironmentLease.ps1')
           . (Join-Path $env:GITHUB_WORKSPACE 'utilities' 'pipelines' 'sharedScripts' 'Repair-HciRejectedConsumer.ps1')
-          $modulePath = 'avm/res/azure-stack-hci/logical-network'
-          if ($env:TEST_PATH -cnotmatch '^tests/e2e/(defaults|waf-aligned)/main\.test\.bicep$') {
-            throw 'Recovery requires the exact rejected logical-network scenario.'
+          $modulePath = $env:MODULE_PATH
+          if ($modulePath -cnotin @('avm/res/azure-stack-hci/logical-network', 'avm/res/hybrid-container-service/provisioned-cluster-instance') -or
+              $env:TEST_PATH -cnotmatch '^tests/e2e/(defaults|waf-aligned)/main\.test\.bicep$') {
+            throw 'Recovery requires an explicitly supported module and scenario.'
+          }
+          $cleanupEvidence = @{}
+          if ($modulePath -ceq 'avm/res/hybrid-container-service/provisioned-cluster-instance') {
+            if ($env:ORIGINAL_RUN_ID -cnotmatch '^\d+$' -or
+                $env:CLEANUP_ARTIFACT -cnotmatch "^bicep-deployment-[a-z0-9-]+-$($env:ORIGINAL_RUN_ID)-[1-9][0-9]*$") {
+              throw 'AKS recovery requires the exact cleanup artifact from the original run.'
+            }
+            $evidenceDirectory = Join-Path $env:RUNNER_TEMP 'hci-consumer-cleanup'
+            $null = New-Item -ItemType Directory -Path $evidenceDirectory -ErrorAction Stop
+            gh run download $env:ORIGINAL_RUN_ID --repo $env:GITHUB_REPOSITORY --name $env:CLEANUP_ARTIFACT --dir $evidenceDirectory
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot download original-run cleanup evidence.' }
+            $files = @(Get-ChildItem -LiteralPath $evidenceDirectory -Force)
+            if ($files.Count -ne 1 -or $files[0].PSIsContainer -or $files[0].Name -cnotlike '*.cleanup.json') {
+              throw 'The cleanup artifact must contain exactly one cleanup state file.'
+            }
+            $cleanupEvidence.CleanupStatePath = $files[0].FullName
+          } elseif ($env:CLEANUP_ARTIFACT) {
+            throw 'Pre-deployment rejection recovery must not supply cleanup state.'
           }
           $owner = Get-HciEnvironmentKey -Value "$env:GITHUB_REPOSITORY|$env:ORIGINAL_RUN_ID|$modulePath|$env:TEST_PATH"
           $context = Get-HciEnvironmentContext -RepoRootPath $env:GITHUB_WORKSPACE `
@@ -788,7 +820,7 @@ jobs:
             -ExpectedCommit $env:ORIGINAL_COMMIT -Branch $env:GITHUB_REF_NAME `
             -ModulePath $modulePath -TestPath $env:TEST_PATH -ExpectedGeneration $env:EXPECTED_GENERATION `
             -RecoveryRunIdentity "$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID" `
-            -AuditPath (Join-Path $env:RUNNER_TEMP 'hci-consumer-recovery.json') -Confirm:$false
+            -AuditPath (Join-Path $env:RUNNER_TEMP 'hci-consumer-recovery.json') @cleanupEvidence -Confirm:$false
           $result | ConvertTo-Json -Compress | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
       - name: "Preserve recovery evidence"
         if: always()

@@ -186,6 +186,50 @@ Describe 'Rejected consumer GitHub evidence' {
     }
     AfterEach { $global:LASTEXITCODE = $script:oldExitCode }
 
+    Context 'Cleaned AKS capacity failure' {
+        BeforeEach {
+            $script:evidenceParameters.ModulePath = 'avm/res/hybrid-container-service/provisioned-cluster-instance'
+            $script:evidenceParameters.TestPath = 'tests/e2e/defaults/main.test.bicep'
+            $script:evidenceParameters.CleanedCapacityFailure = $true
+            $script:logs = @(
+                "Running avm test e2e --ecosystem bicep --example 'tests/e2e/defaults/main.test.bicep' --phase Deploy for 'avm/res/hybrid-container-service/provisioned-cluster-instance';"
+                '2026-12-17T06:11:21.000Z ##[error]Azure deployment error: code: ClusterPrecheckFailed; message: OutOfCapacity'
+                '2026-12-17T06:22:08.000Z avm test cleanup: pass'
+            )
+            $script:job.steps += @(
+                @{ name = 'Complete Azure Local consumer'; status = 'completed'; conclusion = 'skipped' }
+                @{ name = 'Retry deleting leftover test resources (only if an earlier step failed)'; status = 'completed'; conclusion = 'success' }
+                @{ name = 'Upload clean-up state for later recovery'; status = 'completed'; conclusion = 'success' }
+            )
+        }
+
+        It 'accepts a terminal capacity failure only after successful cleanup and evidence preservation' {
+            (Get-HciRejectedConsumerEvidence @script:evidenceParameters).AdmissionError |
+                Should -BeExactly 'ClusterPrecheckFailed/OutOfCapacity; cleanup completed'
+        }
+
+        It 'rejects cleaned capacity evidence with <Case>' -ForEach @(
+            @{ Case = 'failed cleanup' }
+            @{ Case = 'missing artifact upload' }
+            @{ Case = 'unrelated deployment failure' }
+            @{ Case = 'missing cleanup success log' }
+            @{ Case = 'different scenario' }
+            @{ Case = 'different module' }
+            @{ Case = 'active run' }
+        ) {
+            switch ($Case) {
+                'failed cleanup' { $script:job.steps[5].conclusion = 'failure' }
+                'missing artifact upload' { $script:job.steps[6].conclusion = 'skipped' }
+                'unrelated deployment failure' { $script:logs[1] = 'AuthorizationFailed' }
+                'missing cleanup success log' { $script:logs[2] = '' }
+                'different scenario' { $script:evidenceParameters.TestPath = 'tests/e2e/waf-aligned/main.test.bicep' }
+                'different module' { $script:evidenceParameters.ModulePath = 'avm/res/azure-stack-hci/logical-network' }
+                'active run' { $script:run.status = 'in_progress' }
+            }
+            { Get-HciRejectedConsumerEvidence @script:evidenceParameters } | Should -Throw
+        }
+    }
+
     It 'accepts exact latest-attempt terminal evidence of <Rejection> rejection' -ForEach @(
         @{ Rejection = 'reserved tag'; RejectionMessage = "##[error]avm test e2e failed: Native Bicep e2e rejects reserved tag 'Azure Local': protected whole-lifecycle locking is not implemented. No registry fallback is invoked." }
         @{ Rejection = 'management-group input'; RejectionMessage = '##[error]avm test e2e failed: Bicep e2e -ManagementGroupId must be a safe group name, not an ARM resource ID.' }
@@ -194,6 +238,75 @@ Describe 'Rejected consumer GitHub evidence' {
         $evidence = Get-HciRejectedConsumerEvidence @script:evidenceParameters
         $evidence.RunAttempt | Should -Be 1
         $evidence.AdmissionError | Should -BeExactly $RejectionMessage
+    }
+
+    Context 'Completed AKS cleanup state validation' {
+        BeforeEach {
+            $subscription = '11111111-1111-1111-1111-111111111111'
+            $tenant = '22222222-2222-2222-2222-222222222222'
+            $group = "/subscriptions/$subscription/resourceGroups/dep-avm-hci-test"
+            $context = @{ SubscriptionId = $subscription; TenantId = $tenant; Owner = 'a' * 64; TestResourceGroupId = $group }
+            $lock = @{ storageAccountResourceId = 'storage'; fixtureResourceGroupId = 'control'; containerName = 'locks'; blobName = 'lease' }
+            $state = @{
+                schemaVersion = 4; status = 'Complete'; environment = 'AzureCloud'
+                subscriptionId = $subscription; tenantId = $tenant
+                case = @{ path = 'tests/e2e/defaults/main.test.bicep' }
+                ownedResourceGroups = @()
+                deployments = @(@{ status = 'Failed' })
+                resources = @(
+                    @{ id = $group; removed = $true; postProcessed = $true; managedResourceGroupIds = @() }
+                    @{ id = "$group/providers/Microsoft.Kubernetes/connectedClusters/test"; removed = $true; postProcessed = $true; managedResourceGroupIds = @() }
+                )
+                azureLocalConsumer = @{
+                    ownerHash = $context.Owner; generation = 'b' * 32; runIdentity = 'test/fork|123'
+                    subscriptionId = $subscription; tenantId = $tenant
+                    modulePath = 'avm/res/hybrid-container-service/provisioned-cluster-instance'
+                    testPath = 'tests/e2e/defaults/main.test.bicep'; testResourceGroupId = $group
+                    storageAccountResourceId = 'storage'; fixtureResourceGroupId = 'control'; containerName = 'locks'; blobName = 'lease'
+                }
+            }
+            $parameters = @{
+                State = $state; Context = $context; LockConfig = $lock; RunIdentity = 'test/fork|123'
+                ModulePath = $state.azureLocalConsumer.modulePath; TestPath = $state.case.path; ExpectedGeneration = 'b' * 32
+            }
+        }
+
+        It 'accepts completed cleanup for the exact consumer and lock' {
+            { Assert-HciCleanedCapacityState @parameters } | Should -Not -Throw
+        }
+
+        It 'rejects unsafe cleanup state: <Case>' -ForEach @(
+            @{ Case = 'incomplete cleanup' }
+            @{ Case = 'wrong run' }
+            @{ Case = 'wrong owner' }
+            @{ Case = 'wrong generation' }
+            @{ Case = 'wrong subscription' }
+            @{ Case = 'wrong lock' }
+            @{ Case = 'remaining resource' }
+            @{ Case = 'string cleanup flag' }
+            @{ Case = 'pending postprocessing' }
+            @{ Case = 'outside resource' }
+            @{ Case = 'remaining managed group' }
+            @{ Case = 'missing group record' }
+            @{ Case = 'remaining owned group' }
+        ) {
+            switch ($Case) {
+                'incomplete cleanup' { $state.status = 'Pending' }
+                'wrong run' { $state.azureLocalConsumer.runIdentity = 'test/fork|124' }
+                'wrong owner' { $state.azureLocalConsumer.ownerHash = 'c' * 64 }
+                'wrong generation' { $state.azureLocalConsumer.generation = 'c' * 32 }
+                'wrong subscription' { $state.subscriptionId = '33333333-3333-3333-3333-333333333333' }
+                'wrong lock' { $state.azureLocalConsumer.blobName = 'other' }
+                'remaining resource' { $state.resources[1].removed = $false }
+                'string cleanup flag' { $state.resources[1].removed = 'true' }
+                'pending postprocessing' { $state.resources[1].postProcessed = $false }
+                'outside resource' { $state.resources[1].id = '/subscriptions/other/resourceGroups/foundation' }
+                'remaining managed group' { $state.resources[1].managedResourceGroupIds = @('/other') }
+                'missing group record' { $state.resources = @($state.resources[1]) }
+                'remaining owned group' { $state.ownedResourceGroups = @($group) }
+            }
+            { Assert-HciCleanedCapacityState @parameters } | Should -Throw
+        }
     }
 
     It 'rejects <Case>' -ForEach @(
