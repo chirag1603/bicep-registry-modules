@@ -190,7 +190,7 @@ Describe 'Rejected consumer GitHub evidence' {
         BeforeEach {
             $script:evidenceParameters.ModulePath = 'avm/res/hybrid-container-service/provisioned-cluster-instance'
             $script:evidenceParameters.TestPath = 'tests/e2e/defaults/main.test.bicep'
-            $script:evidenceParameters.CleanedCapacityFailure = $true
+            $script:evidenceParameters.CleanedDeploymentFailure = $true
             $script:logs = @(
                 "Running avm test e2e --ecosystem bicep --example 'tests/e2e/defaults/main.test.bicep' --phase Deploy for 'avm/res/hybrid-container-service/provisioned-cluster-instance';"
                 '2026-12-17T06:11:21.000Z ##[error]Azure deployment error: code: ClusterPrecheckFailed; message: OutOfCapacity'
@@ -225,6 +225,60 @@ Describe 'Rejected consumer GitHub evidence' {
                 'different scenario' { $script:evidenceParameters.TestPath = 'tests/e2e/waf-aligned/main.test.bicep' }
                 'different module' { $script:evidenceParameters.ModulePath = 'avm/res/azure-stack-hci/logical-network' }
                 'active run' { $script:run.status = 'in_progress' }
+            }
+            { Get-HciRejectedConsumerEvidence @script:evidenceParameters } | Should -Throw
+        }
+    }
+
+    Context 'Cleaned AKS SSH identity startup failure' {
+        BeforeEach {
+            $script:evidenceParameters.ModulePath = 'avm/res/hybrid-container-service/provisioned-cluster-instance'
+            $script:evidenceParameters.TestPath = 'tests/e2e/max/main.test.bicep'
+            $script:evidenceParameters.CleanedDeploymentFailure = $true
+            $script:logs = @(
+                "Running avm test e2e --ecosystem bicep --example 'tests/e2e/max/main.test.bicep' --phase Deploy for 'avm/res/hybrid-container-service/provisioned-cluster-instance';"
+                '2026-12-17T07:40:53.000Z ##[error]Azure deployment error: code: DeploymentScriptContainerInstancesServiceLoginFailure; message: ERROR: MSI endpoint is not responding.'
+                '2026-12-17T07:40:53.000Z ##[error]Azure deployment error: target: /subscriptions/test/resourceGroups/test/providers/Microsoft.Resources/deploymentScripts/newSshKey-test'
+                '2026-12-17T07:40:53.000Z ##[error]Azure deployment error: code: DeploymentScriptContainerInstancesServiceLoginFailure; message: Error detail: MSI: Failed to acquire tokens after 12 times'
+                '2026-12-17T07:44:08.000Z avm test cleanup: pass'
+            )
+            $script:job.steps += @(
+                @{ name = 'Complete Azure Local consumer'; status = 'completed'; conclusion = 'skipped' }
+                @{ name = 'Retry deleting leftover test resources (only if an earlier step failed)'; status = 'completed'; conclusion = 'success' }
+                @{ name = 'Upload clean-up state for later recovery'; status = 'completed'; conclusion = 'success' }
+            )
+        }
+
+        It 'accepts the exact cleaned max SSH identity failure' {
+            (Get-HciRejectedConsumerEvidence @script:evidenceParameters).AdmissionError |
+                Should -BeExactly 'DeploymentScriptContainerInstancesServiceLoginFailure/MSI endpoint; cleanup completed'
+        }
+
+        It 'rejects SSH identity recovery with <Case>' -ForEach @(
+            @{ Case = 'failed cleanup' }
+            @{ Case = 'missing upload' }
+            @{ Case = 'different scenario' }
+            @{ Case = 'different module' }
+            @{ Case = 'different script' }
+            @{ Case = 'different login failure' }
+            @{ Case = 'missing exhausted retries' }
+            @{ Case = 'missing cleanup log' }
+            @{ Case = 'multiple failure categories' }
+            @{ Case = 'active run' }
+            @{ Case = 'old attempt' }
+        ) {
+            switch ($Case) {
+                'failed cleanup' { $script:job.steps[5].conclusion = 'failure' }
+                'missing upload' { $script:job.steps[6].conclusion = 'skipped' }
+                'different scenario' { $script:evidenceParameters.TestPath = 'tests/e2e/defaults/main.test.bicep' }
+                'different module' { $script:evidenceParameters.ModulePath = 'avm/res/azure-stack-hci/logical-network' }
+                'different script' { $script:logs[2] = $script:logs[2].Replace('newSshKey-test', 'unrelated-script') }
+                'different login failure' { $script:logs[1] = 'AuthorizationFailed' }
+                'missing exhausted retries' { $script:logs[3] = '' }
+                'missing cleanup log' { $script:logs[4] = '' }
+                'multiple failure categories' { $script:logs += '##[error]Azure deployment error: code: ClusterPrecheckFailed; message: OutOfCapacity' }
+                'active run' { $script:run.status = 'in_progress' }
+                'old attempt' { $script:run.run_attempt = 2 }
             }
             { Get-HciRejectedConsumerEvidence @script:evidenceParameters } | Should -Throw
         }
@@ -272,7 +326,7 @@ Describe 'Rejected consumer GitHub evidence' {
         }
 
         It 'accepts completed cleanup for the exact consumer and lock' {
-            { Assert-HciCleanedCapacityState @parameters } | Should -Not -Throw
+            { Assert-HciCleanedDeploymentState @parameters } | Should -Not -Throw
         }
 
         It 'rejects unsafe cleanup state: <Case>' -ForEach @(
@@ -305,7 +359,7 @@ Describe 'Rejected consumer GitHub evidence' {
                 'missing group record' { $state.resources = @($state.resources[1]) }
                 'remaining owned group' { $state.ownedResourceGroups = @($group) }
             }
-            { Assert-HciCleanedCapacityState @parameters } | Should -Throw
+            { Assert-HciCleanedDeploymentState @parameters } | Should -Throw
         }
     }
 
